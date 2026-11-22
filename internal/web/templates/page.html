@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{.PageTitle}}</title>
+  {{template "styles" .}}
+</head>
+<body>
+  <div class="container">
+    <header id="pageHeader">
+      {{if .NeedsAdminSetup}}
+      <div class="setup-banner" role="status">
+        No administrator account exists. <a href="/admin">Open the administration page to create one.</a>
+      </div>
+      {{else if .IsAdmin}}
+      <div class="admin-banner">
+        <span>Administrator access</span>
+        <a href="/admin">Open the administration page</a>
+      </div>
+      {{end}}
+
+      <h1>{{.PageTitle}}</h1>
+    </header>
+
+    <main>
+      {{if .StatusMessage}}
+      <div class="banner banner-success" role="status">
+        {{.StatusMessage}}
+      </div>
+      {{end}}
+
+      {{if .ErrorMessage}}
+      <div class="banner banner-error" role="alert">
+        {{.ErrorMessage}}
+      </div>
+      {{end}}
+
+      <div id="authStatus" class="banner banner-error" role="alert" hidden></div>
+
+      <section class="section" aria-labelledby="balances-heading">
+        <h2 id="balances-heading">Balances</h2>
+        <form id="updateForm" action="/update" method="post">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="note_count" value="{{.NoteCount}}">
+          {{if eq .KidCount 0}}
+          <p>No child accounts exist.</p>
+          {{else}}
+          <div class="balance-grid">
+            {{range .Kids}}
+            <div class="kid-card">
+              <div class="kid-name">{{.Name}}</div>
+              <div class="balance">{{renderBal .Balance}} {{$.Currency}}</div>
+              <div>
+                <label for="balance_adjust_{{.ID}}">Adjustment ({{$.Currency}})</label>
+                <input
+                  type="text"
+                  id="balance_adjust_{{.ID}}"
+                  class="adjust-input"
+                  name="balance_adjust_{{.ID}}"
+                  value="{{index $.AdjustValues .ID}}"
+                  inputmode="decimal"
+                  autocomplete="off"
+                  placeholder="+0.00 or -0.00"
+                  aria-label="Adjust balance for {{.Name}}"
+                >
+              </div>
+            </div>
+            {{end}}
+          </div>
+          <div class="form-group">
+            <label for="note">Note</label>
+            <textarea id="note" name="note" rows="3" placeholder="Optional reason for this change">{{.NoteValue}}</textarea>
+            <p class="help-text">Enter at least one balance adjustment or a note.</p>
+          </div>
+          <button id="updateFormSubmit" type="submit" class="btn-primary">Save</button>
+          {{end}}
+        </form>
+      </section>
+
+      <section class="section" aria-labelledby="notes-heading">
+        <h2 id="notes-heading">Notes</h2>
+        <div class="note-controls">
+          <form action="/" method="get" class="inline">
+            <label for="note_count">How many notes:</label>
+            <input type="number" id="note_count" class="small" name="note_count" min="1" value="{{.NoteCount}}">
+            <input type="submit" value="Go">
+          </form>
+        </div>
+
+        {{if .Notes}}
+        <ul class="notes-list">
+          {{range .Notes}}
+          <li class="note-card">
+            {{if .Value}}<div class="note-text">{{.Value}}</div>{{end}}
+            {{if .Ledger}}
+            <div class="note-ledger">
+              {{range $i, $entry := .Ledger}}{{if $i}}<br>{{end}}
+              <strong>{{.KidName}}:</strong>
+              <span class="{{if gt .Diff 0}}delta-pos{{else if lt .Diff 0}}delta-neg{{else}}delta-zero{{end}}">{{plusMinus .Diff}} {{$.Currency}}</span>
+              <span class="ledger-detail">({{renderBal .Start}} {{plusMinus .Diff}} = {{renderBal .End}} {{$.Currency}})</span>
+              {{end}}
+            </div>
+            {{end}}
+            <div class="note-date">{{formatDate .Created}} by {{.Author}}</div>
+          </li>
+          {{end}}
+        </ul>
+        {{else}}
+        <p>No notes exist.</p>
+        {{end}}
+      </section>
+    </main>
+  </div>
+
+  <script>
+    {{if and (not .NeedsAdminSetup) (not .IsAdmin)}}
+    (async function checkAdminAccess() {
+      const header = document.getElementById('pageHeader');
+      if (!header) return;
+      try {
+        const response = await fetch('/admin/check', {
+          method: 'HEAD',
+          redirect: 'manual'
+        });
+        if (response.type !== 'opaqueredirect' && response.status === 200) {
+          const banner = document.createElement('div');
+          banner.className = 'admin-banner';
+          const label = document.createElement('span');
+          label.textContent = 'Administrator access';
+          const link = document.createElement('a');
+          link.href = '/admin';
+          link.textContent = 'Open the administration page';
+          banner.appendChild(label);
+          banner.appendChild(link);
+          header.insertBefore(banner, header.firstChild);
+        }
+      } catch (err) {
+        // Leave the banner hidden when the check fails.
+      }
+    })();
+    {{end}}
+
+    const updateForm = document.getElementById('updateForm');
+    const authStatus = document.getElementById('authStatus');
+    if (updateForm) {
+      updateForm.addEventListener('submit', async function(event) {
+        event.preventDefault();
+        const form = this;
+        const btn = document.getElementById('updateFormSubmit');
+        if (!btn) {
+          form.submit();
+          return;
+        }
+        const originalText = btn.textContent;
+        const resetButton = () => {
+          btn.disabled = false;
+          btn.textContent = originalText;
+        };
+        const showAuthError = (message, includeLink) => {
+          if (!authStatus) return;
+          authStatus.textContent = message;
+          if (includeLink) {
+            const space = document.createTextNode(' ');
+            const link = document.createElement('a');
+            link.href = '/update?check';
+            link.target = '_blank';
+            link.rel = 'noopener';
+            link.textContent = 'Open the authentication page.';
+            authStatus.appendChild(space);
+            authStatus.appendChild(link);
+          }
+          authStatus.hidden = false;
+        };
+
+        if (authStatus) {
+          authStatus.hidden = true;
+          authStatus.textContent = '';
+        }
+        btn.disabled = true;
+        btn.textContent = 'Authenticating...';
+
+        try {
+          const response = await fetch('/update?check', {
+            method: 'HEAD',
+            redirect: 'manual'
+          });
+
+          if (response.type === 'opaqueredirect' || response.status !== 200) {
+            const authTab = window.open('/update?check', '_blank');
+            if (!authTab) {
+              showAuthError('The browser blocked the popup. Allow popups to authenticate.', true);
+              resetButton();
+              return;
+            }
+
+            let finished = false;
+            const cleanup = () => {
+              finished = true;
+              window.removeEventListener('message', messageHandler);
+              window.clearInterval(closeCheck);
+            };
+            const messageHandler = (event) => {
+              if (event.origin !== window.location.origin) return;
+              if (event.data === 'auth_complete') {
+                cleanup();
+                form.submit();
+              }
+            };
+            const closeCheck = window.setInterval(() => {
+              if (!finished && authTab.closed) {
+                cleanup();
+                resetButton();
+                showAuthError('Authentication did not complete. Submit again to retry.', false);
+              }
+            }, 500);
+            window.addEventListener('message', messageHandler);
+          } else {
+            form.submit();
+          }
+        } catch (err) {
+          resetButton();
+          showAuthError('The request failed to check authentication. Try again.', false);
+        }
+      });
+    }
+  </script>
+</body>
+</html>

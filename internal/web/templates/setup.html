@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Setup - Administration</title>
+  {{template "styles" .}}
+</head>
+<body>
+  <div class="container container-narrow">
+    <main>
+      <h1>Administrator Setup</h1>
+      {{if .ErrorMessage}}
+      <div class="banner banner-error" role="alert">
+        {{.ErrorMessage}}
+      </div>
+      {{end}}
+
+      {{if .CreatedUsername}}
+      <div class="banner banner-success" role="status">
+        The server created the administrator account <strong>{{.CreatedUsername}}</strong>.
+      </div>
+      <p class="setup-continue">
+        <a href="/admin">Continue to Administration</a>
+      </p>
+      {{else}}
+      <p>No administrator account exists. Create the initial administrator account.</p>
+      <form action="/admin/setup" method="post">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <div class="form-group">
+          <label for="username">Username</label>
+          <input type="text" id="username" name="username" value="{{.Username}}" autocomplete="username" required autofocus>
+          <p class="help-text">Match the username supplied by your authentication proxy.</p>
+        </div>
+        <button type="submit" class="btn-primary">Create Administrator</button>
+      </form>
+      {{end}}
+    </main>
+  </div>
+</body>
+</html>

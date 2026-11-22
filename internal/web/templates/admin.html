@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{.PageTitle}} - Administration</title>
+  {{template "styles" .}}
+</head>
+<body>
+  <div class="container">
+    <header class="page-header">
+      <h1>Administration</h1>
+      <nav aria-label="Primary">
+        <a href="/" class="btn">Back to Tracker</a>
+      </nav>
+    </header>
+
+    <nav class="subnav" aria-label="Administration sections">
+      <a href="#settings-section">System Settings</a>
+      <a href="#kids-section">Child Accounts</a>
+      <a href="#users-section">User Accounts</a>
+    </nav>
+
+    <main>
+      {{if .StatusMessage}}
+      <div class="banner banner-success" role="status">
+        {{.StatusMessage}}
+      </div>
+      {{end}}
+
+      {{if .ErrorMessage}}
+      <div class="banner banner-error" role="alert">
+        {{.ErrorMessage}}
+      </div>
+      {{end}}
+
+      <section id="settings-section" class="section" aria-labelledby="settings-heading">
+        <h2 id="settings-heading">System Settings</h2>
+        <form action="/admin/settings" method="post">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <div class="form-group">
+            <label for="page_title">Page Title</label>
+            <input type="text" id="page_title" name="page_title" value="{{.Settings.PageTitle}}" required>
+          </div>
+          <div class="form-group">
+            <label for="currency">Currency</label>
+            <input type="text" id="currency" name="currency" value="{{.Settings.Currency}}" required>
+          </div>
+          <div class="form-group">
+            <label for="timezone">Timezone</label>
+            <input type="text" id="timezone" name="timezone" value="{{.Settings.Timezone}}" required>
+            <p class="help-text">Use an IANA timezone name such as Europe/Zurich or UTC.</p>
+          </div>
+          <div class="form-group">
+            <label for="default_note_count">Default Note Count</label>
+            <input type="number" id="default_note_count" name="default_note_count" value="{{.Settings.DefaultNoteCount}}" min="1" required>
+          </div>
+          <div class="form-group">
+            <label for="max_note_count">Maximum Note Count</label>
+            <input type="number" id="max_note_count" name="max_note_count" value="{{.Settings.MaxNoteCount}}" min="1" max="10000" required>
+          </div>
+          <div class="form-group">
+            <label for="allowance_author">Allowance Author</label>
+            <input type="text" id="allowance_author" name="allowance_author" value="{{.Settings.AllowanceAuthor}}" required>
+          </div>
+          <div class="form-group">
+            <label for="birthday_allowance_increment">Birthday Allowance Increment ({{.Settings.Currency}})</label>
+            <input type="text" id="birthday_allowance_increment" name="birthday_allowance_increment" value="{{renderBal .Settings.BirthdayAllowanceIncrement}}" inputmode="decimal" required>
+          </div>
+          <button type="submit" class="btn-primary">Save Settings</button>
+        </form>
+      </section>
+
+      <section id="kids-section" class="section" aria-labelledby="kids-heading">
+        <h2 id="kids-heading">Child Accounts</h2>
+        {{if .Kids}}
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Birthday</th>
+                <th>Balance</th>
+                <th>Allowance</th>
+                <th>Last Allowance</th>
+                <th>Edit</th>
+                <th>Delete</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .Kids}}
+              <tr>
+                <td><strong>{{.Name}}</strong></td>
+                <td class="num">{{.Birthday}}</td>
+                <td class="num">{{.Balance}} {{$.Settings.Currency}}</td>
+                <td class="num">{{.Allowance}} {{$.Settings.Currency}}</td>
+                <td class="num">{{.LastAllowance}}</td>
+                <td>
+                  <form action="/admin/kids/update" method="post" class="inline-edit-form">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                    <input type="hidden" name="id" value="{{.ID}}">
+                    <input type="text" class="small" name="name" value="{{.Name}}" aria-label="Name for {{.Name}}" required>
+                    <input type="number" class="tiny" name="birthday_month" value="{{if .BirthdayMonth}}{{.BirthdayMonth}}{{end}}" placeholder="MM" min="1" max="12" aria-label="Birthday month for {{.Name}}">
+                    <input type="number" class="tiny" name="birthday_day" value="{{if .BirthdayDay}}{{.BirthdayDay}}{{end}}" placeholder="DD" min="1" max="31" aria-label="Birthday day for {{.Name}}">
+                    <input type="text" class="small" name="allowance" value="{{.Allowance}}" inputmode="decimal" aria-label="Allowance for {{.Name}}" required>
+                    <input type="date" class="small" name="last_allowance" value="{{.LastAllowance}}" aria-label="Last allowance date for {{.Name}}" required>
+                    <button type="submit">Update</button>
+                  </form>
+                </td>
+                <td>
+                  <form action="/admin/kids/delete" method="post" class="confirm-delete-form" data-confirm-title="Delete this child account?" data-confirm-target="{{.Name}}" onsubmit="return confirm('Delete this child account?');">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                    <input type="hidden" name="id" value="{{.ID}}">
+                    <button type="submit" class="btn-danger">Delete</button>
+                  </form>
+                </td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+        {{else}}
+        <p>No child accounts exist.</p>
+        {{end}}
+
+        <details class="disclosure"{{if not .Kids}} open{{end}}>
+          <summary>Add Child</summary>
+          <form action="/admin/kids/create" method="post">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <div class="form-group">
+              <label for="kid_name">Name</label>
+              <input type="text" id="kid_name" name="name" required>
+            </div>
+            <div class="form-group">
+              <label for="birthday_month">Birthday (optional)</label>
+              <div class="field-row">
+                <input type="number" class="tiny" id="birthday_month" name="birthday_month" placeholder="MM" min="1" max="12" aria-label="Birthday month">
+                <input type="number" class="tiny" id="birthday_day" name="birthday_day" placeholder="DD" min="1" max="31" aria-label="Birthday day">
+              </div>
+              <p class="help-text">Enter month (1 to 12) and day (1 to 31), or leave both empty.</p>
+            </div>
+            <div class="form-group">
+              <label for="initial_balance">Initial Balance ({{.Settings.Currency}})</label>
+              <input type="text" id="initial_balance" name="initial_balance" value="0.00" inputmode="decimal" required>
+            </div>
+            <div class="form-group">
+              <label for="kid_allowance">Allowance ({{.Settings.Currency}})</label>
+              <input type="text" id="kid_allowance" name="allowance" value="0.00" inputmode="decimal" required>
+            </div>
+            <div class="form-group">
+              <label for="last_allowance">Last Allowance Date</label>
+              <input type="date" id="last_allowance" name="last_allowance" required>
+            </div>
+            <button type="submit" class="btn-primary">Add Child</button>
+          </form>
+        </details>
+      </section>
+
+      <section id="users-section" class="section" aria-labelledby="users-heading">
+        <h2 id="users-heading">User Accounts</h2>
+        {{if .Users}}
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Username</th>
+                <th>Role</th>
+                <th>Toggle Role</th>
+                <th>Delete</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .Users}}
+              <tr>
+                <td><strong>{{.Username}}</strong></td>
+                <td>{{if .IsAdmin}}Administrator{{else}}Standard User{{end}}</td>
+                <td>
+                  <form action="/admin/users/update" method="post" class="inline">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                    <input type="hidden" name="id" value="{{.ID}}">
+                    {{if .IsAdmin}}
+                    <input type="hidden" name="is_admin" value="0">
+                    <button type="submit">Demote to Standard User</button>
+                    {{else}}
+                    <input type="hidden" name="is_admin" value="1">
+                    <button type="submit">Promote to Administrator</button>
+                    {{end}}
+                  </form>
+                </td>
+                <td>
+                  <form action="/admin/users/delete" method="post" class="inline confirm-delete-form" data-confirm-title="Delete this user account?" data-confirm-target="{{.Username}}" onsubmit="return confirm('Delete this user account?');">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                    <input type="hidden" name="id" value="{{.ID}}">
+                    <button type="submit" class="btn-danger">Delete</button>
+                  </form>
+                </td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+        {{else}}
+        <p>No user accounts exist.</p>
+        {{end}}
+
+        <details class="disclosure">
+          <summary>Add User</summary>
+          <form action="/admin/users/create" method="post">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <div class="form-group">
+              <label for="user_name">Username</label>
+              <input type="text" id="user_name" name="username" required>
+            </div>
+            <div class="form-group">
+              <label class="checkbox-label">
+                <input type="checkbox" name="is_admin" value="1">
+                <span>Administrator</span>
+              </label>
+            </div>
+            <button type="submit" class="btn-primary">Add User</button>
+          </form>
+        </details>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="confirmDialog" class="confirm-dialog" aria-labelledby="confirmDialogTitle">
+    <h2 id="confirmDialogTitle">Confirm Deletion</h2>
+    <p id="confirmDialogBody"></p>
+    <div class="dialog-actions">
+      <button type="button" id="confirmDialogCancel">Cancel</button>
+      <button type="button" id="confirmDialogSubmit" class="btn-danger">Delete</button>
+    </div>
+  </dialog>
+
+  <script>
+    const confirmDialog = document.getElementById('confirmDialog');
+    if (confirmDialog && typeof confirmDialog.showModal === 'function') {
+      const dialogTitle = document.getElementById('confirmDialogTitle');
+      const dialogBody = document.getElementById('confirmDialogBody');
+      const cancelBtn = document.getElementById('confirmDialogCancel');
+      const submitBtn = document.getElementById('confirmDialogSubmit');
+      let pendingForm = null;
+
+      document.querySelectorAll('form.confirm-delete-form').forEach((form) => {
+        form.onsubmit = null;
+        form.addEventListener('submit', (event) => {
+          event.preventDefault();
+          pendingForm = form;
+          const title = form.dataset.confirmTitle || 'Confirm deletion';
+          const target = form.dataset.confirmTarget || '';
+          dialogTitle.textContent = title;
+          dialogBody.textContent = target
+            ? 'This permanently deletes "' + target + '".'
+            : 'This action cannot be undone.';
+          submitBtn.textContent = target ? 'Delete ' + target : 'Delete';
+          confirmDialog.showModal();
+        });
+      });
+
+      cancelBtn.addEventListener('click', () => {
+        pendingForm = null;
+        confirmDialog.close();
+      });
+
+      submitBtn.addEventListener('click', () => {
+        const form = pendingForm;
+        pendingForm = null;
+        confirmDialog.close();
+        if (form) {
+          form.submit();
+        }
+      });
+    }
+  </script>
+</body>
+</html>

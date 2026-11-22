@@ -1,0 +1,546 @@
+{{define "styles"}}
+  <style>
+    :root {
+      --color-bg: #F1F5F9;
+      --color-surface: #FFFFFF;
+      --color-surface-subtle: #F8FAFC;
+      --color-text: #0F172A;
+      --color-muted: #475569;
+      --color-border: #CBD5E1;
+      --color-border-strong: #94A3B8;
+      --color-primary: #1D4ED8;
+      --color-primary-hover: #1E40AF;
+      --color-on-primary: #FFFFFF;
+      --color-secondary-bg: #F1F5F9;
+      --color-secondary-hover: #E2E8F0;
+      --color-link: #1D4ED8;
+      --color-positive: #15803D;
+      --color-positive-bg: #DCFCE7;
+      --color-positive-border: #86EFAC;
+      --color-negative: #B91C1C;
+      --color-negative-bg: #FEE2E2;
+      --color-negative-border: #FCA5A5;
+      --color-warning: #854D0E;
+      --color-warning-bg: #FEF9C3;
+      --color-warning-border: #FDE047;
+      --color-ring: #2563EB;
+      --radius: 8px;
+      --radius-sm: 6px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --color-bg: #0F172A;
+        --color-surface: #1E293B;
+        --color-surface-subtle: #0F172A;
+        --color-text: #F8FAFC;
+        --color-muted: #94A3B8;
+        --color-border: #334155;
+        --color-border-strong: #475569;
+        --color-primary: #3B82F6;
+        --color-primary-hover: #2563EB;
+        --color-on-primary: #FFFFFF;
+        --color-secondary-bg: #334155;
+        --color-secondary-hover: #475569;
+        --color-link: #60A5FA;
+        --color-positive: #4ADE80;
+        --color-positive-bg: #052E16;
+        --color-positive-border: #166534;
+        --color-negative: #F87171;
+        --color-negative-bg: #450A0A;
+        --color-negative-border: #991B1B;
+        --color-warning: #FDE047;
+        --color-warning-bg: #422006;
+        --color-warning-border: #854D0E;
+        --color-ring: #60A5FA;
+        --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      background-color: var(--color-bg);
+      color: var(--color-text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      margin: 20px;
+    }
+
+    .container {
+      max-width: 840px;
+      margin: 0 auto;
+      background: var(--color-surface);
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius);
+      padding: 24px;
+      box-shadow: var(--shadow);
+    }
+
+    .container-narrow {
+      max-width: 560px;
+      margin: 40px auto;
+    }
+
+    h1, h2, h3 {
+      margin-top: 0;
+      line-height: 1.25;
+      color: var(--color-text);
+    }
+
+    h1 {
+      font-size: 1.75rem;
+      margin-bottom: 16px;
+    }
+
+    h2 {
+      font-size: 1.25rem;
+      margin-bottom: 12px;
+    }
+
+    h3 {
+      font-size: 1.05rem;
+      margin-bottom: 10px;
+    }
+
+    a {
+      color: var(--color-link);
+      text-underline-offset: 2px;
+    }
+
+    a:hover {
+      opacity: 0.85;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--color-ring);
+      outline-offset: 2px;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .page-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .page-header h1 {
+      margin-bottom: 0;
+    }
+
+    .subnav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+
+    .subnav a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 36px;
+      padding: 4px 12px;
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-sm);
+      background: var(--color-surface-subtle);
+      text-decoration: none;
+      font-size: 0.9rem;
+      font-weight: 500;
+    }
+
+    .subnav a:hover {
+      background: var(--color-secondary-hover);
+    }
+
+    .banner, .setup-banner, .admin-banner {
+      padding: 12px 14px;
+      margin-bottom: 16px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--color-border);
+      font-weight: 500;
+    }
+
+    .banner-success {
+      background: var(--color-positive-bg);
+      border-color: var(--color-positive-border);
+      color: var(--color-positive);
+    }
+
+    .banner-error {
+      background: var(--color-negative-bg);
+      border-color: var(--color-negative-border);
+      color: var(--color-negative);
+    }
+
+    .setup-banner {
+      background: var(--color-warning-bg);
+      border-color: var(--color-warning-border);
+      color: var(--color-warning);
+    }
+
+    .admin-banner {
+      background: var(--color-surface-subtle);
+      border-color: var(--color-border);
+      color: var(--color-text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .section {
+      border-top: 1px solid var(--color-border);
+      padding-top: 20px;
+      margin-top: 24px;
+    }
+
+    .balance-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .kid-card {
+      background: var(--color-surface-subtle);
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-sm);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .kid-name {
+      font-weight: 600;
+      font-size: 1rem;
+    }
+
+    .balance {
+      font-size: 1.35rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .num {
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .delta-pos {
+      color: var(--color-positive);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .delta-neg {
+      color: var(--color-negative);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .delta-zero {
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      margin-bottom: 16px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    th, td {
+      border: 1px solid var(--color-border);
+      padding: 10px 12px;
+      text-align: left;
+      vertical-align: middle;
+    }
+
+    th {
+      background: var(--color-surface-subtle);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .inline-edit-form {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    form.inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    label {
+      display: block;
+      margin-bottom: 4px;
+      font-weight: 600;
+      font-size: 0.92rem;
+    }
+
+    label.checkbox-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .help-text {
+      color: var(--color-muted);
+      font-size: 0.85rem;
+      margin-top: 4px;
+      margin-bottom: 0;
+    }
+
+    .form-group {
+      margin-bottom: 14px;
+    }
+
+    .field-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    input[type="text"],
+    input[type="number"],
+    input[type="date"],
+    select,
+    textarea {
+      width: 100%;
+      max-width: 340px;
+      min-height: 40px;
+      padding: 8px 10px;
+      border: 1px solid var(--color-border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--color-surface);
+      color: var(--color-text);
+      font-family: inherit;
+      font-size: 1rem;
+      transition: border-color 150ms ease;
+    }
+
+    textarea {
+      max-width: 100%;
+      resize: vertical;
+    }
+
+    input.adjust-input {
+      max-width: 100%;
+      font-variant-numeric: tabular-nums;
+    }
+
+    input.small {
+      width: auto;
+      min-width: 72px;
+      max-width: 150px;
+    }
+
+    input.tiny {
+      width: 68px;
+      min-width: 68px;
+    }
+
+    button,
+    input[type="submit"],
+    .btn,
+    .setup-continue a {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 40px;
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--color-border-strong);
+      background: var(--color-secondary-bg);
+      color: var(--color-text);
+      font-family: inherit;
+      font-size: 0.95rem;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background-color 150ms ease, border-color 150ms ease;
+    }
+
+    button:hover,
+    input[type="submit"]:hover,
+    .btn:hover,
+    .setup-continue a:hover {
+      background: var(--color-secondary-hover);
+      opacity: 1;
+    }
+
+    button:disabled,
+    input[type="submit"]:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .btn-primary,
+    .setup-continue a {
+      background: var(--color-primary);
+      border-color: var(--color-primary);
+      color: var(--color-on-primary);
+    }
+
+    .btn-primary:hover,
+    .setup-continue a:hover {
+      background: var(--color-primary-hover);
+      border-color: var(--color-primary-hover);
+    }
+
+    .btn-danger {
+      background: var(--color-negative-bg);
+      border-color: var(--color-negative-border);
+      color: var(--color-negative);
+    }
+
+    .btn-danger:hover {
+      filter: brightness(0.95);
+    }
+
+    .note-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .note-controls label {
+      margin-bottom: 0;
+    }
+
+    .notes-list {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .note-card {
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-sm);
+      background: var(--color-surface-subtle);
+      padding: 12px 14px;
+    }
+
+    .note-text {
+      margin-bottom: 8px;
+      white-space: pre-wrap;
+    }
+
+    .note-ledger {
+      margin-bottom: 8px;
+    }
+
+    .note-date, .ledger-detail {
+      color: var(--color-muted);
+      font-size: 0.875rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    details.disclosure {
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-sm);
+      padding: 12px 14px;
+      background: var(--color-surface-subtle);
+      margin-top: 12px;
+    }
+
+    details.disclosure summary {
+      cursor: pointer;
+      font-weight: 600;
+      min-height: 36px;
+      display: flex;
+      align-items: center;
+    }
+
+    details.disclosure[open] summary {
+      margin-bottom: 12px;
+    }
+
+    dialog.confirm-dialog {
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius);
+      background: var(--color-surface);
+      color: var(--color-text);
+      padding: 20px;
+      max-width: 420px;
+      width: calc(100% - 32px);
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.25);
+    }
+
+    dialog.confirm-dialog::backdrop {
+      background: rgba(15, 23, 42, 0.55);
+    }
+
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+      margin-top: 18px;
+    }
+
+    @media (max-width: 640px) {
+      body {
+        margin: 10px;
+      }
+
+      .container {
+        padding: 16px;
+      }
+
+      button,
+      input[type="submit"],
+      .btn,
+      input[type="text"],
+      input[type="number"],
+      input[type="date"],
+      select {
+        min-height: 44px;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition: none !important;
+        animation: none !important;
+      }
+    }
+  </style>
+{{end}}

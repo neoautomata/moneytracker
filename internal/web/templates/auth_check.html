@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Authentication Complete</title>
+</head>
+<body>
+  <script>
+    if (window.opener) {
+      window.opener.postMessage("auth_complete", window.location.origin);
+    }
+    window.close();
+  </script>
+</body>
+</html>
