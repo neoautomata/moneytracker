@@ -1981,3 +1981,52 @@ func TestStoreSettingsFailClosedOnCorruptedOrMissingNumericSettings(t *testing.T
 		})
 	}
 }
+
+func TestStoreSourceCurrenciesSettingsPersistence(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "fx_settings.db")
+	ctx := context.Background()
+
+	defaults := defaultTestSettings()
+	defaults.SourceCurrencies = "USD,EUR"
+	s, err := Open(ctx, dbPath, defaults)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer s.Close()
+
+	loaded, err := s.Settings(ctx)
+	if err != nil {
+		t.Fatalf("Settings failed: %v", err)
+	}
+	if loaded.SourceCurrencies != "USD,EUR" {
+		t.Fatalf("SourceCurrencies = %q, want USD,EUR", loaded.SourceCurrencies)
+	}
+
+	updated := loaded
+	updated.SourceCurrencies = "USD,GBP"
+	if err := s.UpdateSettings(ctx, updated); err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+
+	reloaded, err := s.Settings(ctx)
+	if err != nil {
+		t.Fatalf("Settings reload failed: %v", err)
+	}
+	if reloaded.SourceCurrencies != "USD,GBP" {
+		t.Fatalf("reloaded SourceCurrencies = %q, want USD,GBP", reloaded.SourceCurrencies)
+	}
+
+	// Clearing source currencies succeeds and persists.
+	updated.SourceCurrencies = ""
+	if err := s.UpdateSettings(ctx, updated); err != nil {
+		t.Fatalf("UpdateSettings clear failed: %v", err)
+	}
+	cleared, err := s.Settings(ctx)
+	if err != nil {
+		t.Fatalf("Settings after clear failed: %v", err)
+	}
+	if cleared.SourceCurrencies != "" {
+		t.Fatalf("cleared SourceCurrencies = %q, want empty", cleared.SourceCurrencies)
+	}
+}

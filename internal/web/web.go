@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	htmltmpl "html/template"
@@ -12,11 +13,13 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/neoautomata/moneytracker/internal/auth"
+	"github.com/neoautomata/moneytracker/internal/fx"
 	"github.com/neoautomata/moneytracker/internal/model"
 	"github.com/neoautomata/moneytracker/internal/money"
 	"github.com/neoautomata/moneytracker/internal/store"
@@ -75,20 +78,28 @@ type DataStore interface {
 	BootstrapFirstAdmin(ctx context.Context, username string) (bool, error)
 }
 
+// RateProvider fetches exchange rates for currency conversion.
+type RateProvider interface {
+	Rate(ctx context.Context, from, to string) (fx.Rate, error)
+	Rates(ctx context.Context, sources []string, to string) (map[string]fx.Rate, map[string]error)
+}
+
 type pageData struct {
-	PageTitle       string
-	Currency        string
-	NoteCount       int
-	KidCount        int
-	Kids            []model.Kid
-	Notes           []model.Note
-	CSRFToken       string
-	NeedsAdminSetup bool
-	IsAdmin         bool
-	StatusMessage   string
-	ErrorMessage    string
-	NoteValue       string
-	AdjustValues    map[int64]string
+	PageTitle        string
+	Currency         string
+	SourceCurrencies []string
+	NoteCount        int
+	KidCount         int
+	Kids             []model.Kid
+	Notes            []model.Note
+	CSRFToken        string
+	NeedsAdminSetup  bool
+	IsAdmin          bool
+	StatusMessage    string
+	ErrorMessage     string
+	NoteValue        string
+	AdjustValues     map[int64]string
+	AdjustCurrencies map[int64]string
 }
 
 type setupPageData struct {
@@ -99,13 +110,14 @@ type setupPageData struct {
 }
 
 type adminPageData struct {
-	PageTitle     string
-	Settings      model.Settings
-	Kids          []adminKidItem
-	Users         []model.User
-	StatusMessage string
-	ErrorMessage  string
-	CSRFToken     string
+	PageTitle             string
+	Settings              model.Settings
+	SourceCurrenciesValue string
+	Kids                  []adminKidItem
+	Users                 []model.User
+	StatusMessage         string
+	ErrorMessage          string
+	CSRFToken             string
 }
 
 type adminKidItem struct {
@@ -125,11 +137,12 @@ type webServer struct {
 	trustedProxies []netip.Prefix
 	nowFunc        func() time.Time
 	logger         *log.Logger
+	rates          RateProvider
 	adminMux       *http.ServeMux
 }
 
 // NewHandler constructs an HTTP handler with registered application routes.
-func NewHandler(ds DataStore, authHeader string, trustedProxies []netip.Prefix, nowFunc func() time.Time, logger *log.Logger) http.Handler {
+func NewHandler(ds DataStore, authHeader string, trustedProxies []netip.Prefix, nowFunc func() time.Time, logger *log.Logger, rates RateProvider) http.Handler {
 	if nowFunc == nil {
 		nowFunc = time.Now
 	}
@@ -142,6 +155,7 @@ func NewHandler(ds DataStore, authHeader string, trustedProxies []netip.Prefix, 
 		trustedProxies: trustedProxies,
 		nowFunc:        nowFunc,
 		logger:         logger,
+		rates:          rates,
 		adminMux:       http.NewServeMux(),
 	}
 
@@ -159,6 +173,7 @@ func NewHandler(ds DataStore, authHeader string, trustedProxies []netip.Prefix, 
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", ws.handleHome)
+	mux.HandleFunc("GET /rates", ws.handleRates)
 	mux.HandleFunc("GET /update", ws.handleUpdateAuthCheck)
 	mux.HandleFunc("HEAD /update", ws.handleUpdateAuthCheck)
 	mux.HandleFunc("POST /update", ws.handleUpdatePost)
@@ -175,7 +190,7 @@ func (ws *webServer) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "same-origin")
 
-		if strings.HasPrefix(r.URL.Path, "/update") || strings.HasPrefix(r.URL.Path, "/admin") {
+		if strings.HasPrefix(r.URL.Path, "/update") || strings.HasPrefix(r.URL.Path, "/admin") || r.URL.Path == "/rates" {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 
@@ -192,10 +207,10 @@ func (ws *webServer) handleHome(w http.ResponseWriter, r *http.Request) {
 	}
 
 	statusMsg := consumeHomeStatusCookie(w, r)
-	ws.renderHome(w, r, http.StatusOK, noteCount, statusMsg, "", "", nil)
+	ws.renderHome(w, r, http.StatusOK, noteCount, statusMsg, "", "", nil, nil)
 }
 
-func (ws *webServer) renderHome(w http.ResponseWriter, r *http.Request, statusCode int, noteCount int, statusMsg string, errMsg string, noteVal string, adjustVals map[int64]string) {
+func (ws *webServer) renderHome(w http.ResponseWriter, r *http.Request, statusCode int, noteCount int, statusMsg string, errMsg string, noteVal string, adjustVals map[int64]string, adjustCurrencies map[int64]string) {
 	data, err := ws.store.LoadHomeData(r.Context(), noteCount, ws.nowFunc())
 	if err != nil {
 		http.Error(w, "The server failed to load tracker data.", http.StatusInternalServerError)
@@ -205,19 +220,21 @@ func (ws *webServer) renderHome(w http.ResponseWriter, r *http.Request, statusCo
 	csrfToken := auth.EnsureCSRFToken(w, r)
 
 	viewData := pageData{
-		PageTitle:       data.Settings.PageTitle,
-		Currency:        data.Settings.Currency,
-		NoteCount:       noteCount,
-		KidCount:        len(data.Kids),
-		Kids:            data.Kids,
-		Notes:           data.Notes,
-		CSRFToken:       csrfToken,
-		NeedsAdminSetup: data.NeedsAdminSetup,
-		IsAdmin:         ws.isRequestAdmin(r),
-		StatusMessage:   statusMsg,
-		ErrorMessage:    errMsg,
-		NoteValue:       noteVal,
-		AdjustValues:    adjustVals,
+		PageTitle:        data.Settings.PageTitle,
+		Currency:         data.Settings.Currency,
+		SourceCurrencies: data.Settings.EffectiveSourceCurrencies(),
+		NoteCount:        noteCount,
+		KidCount:         len(data.Kids),
+		Kids:             data.Kids,
+		Notes:            data.Notes,
+		CSRFToken:        csrfToken,
+		NeedsAdminSetup:  data.NeedsAdminSetup,
+		IsAdmin:          ws.isRequestAdmin(r),
+		StatusMessage:    statusMsg,
+		ErrorMessage:     errMsg,
+		NoteValue:        noteVal,
+		AdjustValues:     adjustVals,
+		AdjustCurrencies: adjustCurrencies,
 	}
 	if viewData.NoteCount <= 0 {
 		viewData.NoteCount = data.Settings.DefaultNoteCount
@@ -234,12 +251,74 @@ func (ws *webServer) renderHome(w http.ResponseWriter, r *http.Request, statusCo
 	_, _ = w.Write(buf.Bytes())
 }
 
-func (ws *webServer) respondHomeError(w http.ResponseWriter, r *http.Request, statusCode int, msg string, noteCount int, noteVal string, adjustVals map[int64]string) {
+func (ws *webServer) respondHomeError(w http.ResponseWriter, r *http.Request, statusCode int, msg string, noteCount int, noteVal string, adjustVals map[int64]string, adjustCurrencies map[int64]string) {
 	if wantsHTML(r) {
-		ws.renderHome(w, r, statusCode, noteCount, "", msg, noteVal, adjustVals)
+		ws.renderHome(w, r, statusCode, noteCount, "", msg, noteVal, adjustVals, adjustCurrencies)
 		return
 	}
 	http.Error(w, msg, statusCode)
+}
+
+type rateEntryJSON struct {
+	Rate string `json:"rate"`
+	Date string `json:"date"`
+}
+
+type ratesResponseJSON struct {
+	Target string                   `json:"target"`
+	Rates  map[string]rateEntryJSON `json:"rates"`
+	Errors map[string]string        `json:"errors,omitempty"`
+}
+
+func (ws *webServer) handleRates(w http.ResponseWriter, r *http.Request) {
+	settings, err := ws.store.Settings(r.Context())
+	if err != nil {
+		http.Error(w, "The server failed to load system settings.", http.StatusInternalServerError)
+		return
+	}
+
+	sources := settings.EffectiveSourceCurrencies()
+	resp := ratesResponseJSON{
+		Target: settings.Currency,
+		Rates:  make(map[string]rateEntryJSON, len(sources)),
+	}
+
+	if len(sources) > 0 {
+		if ws.rates == nil {
+			resp.Errors = make(map[string]string, len(sources))
+			for _, src := range sources {
+				resp.Errors[src] = fmt.Sprintf("The exchange rate for %s to %s is unavailable.", src, settings.Currency)
+			}
+		} else {
+			ratesMap, errsMap := ws.rates.Rates(r.Context(), sources, settings.Currency)
+			for code, rate := range ratesMap {
+				resp.Rates[code] = rateEntryJSON{
+					Rate: rate.Value,
+					Date: rate.Date,
+				}
+			}
+			if len(errsMap) > 0 {
+				resp.Errors = make(map[string]string, len(errsMap))
+				for code, rateErr := range errsMap {
+					if errors.Is(rateErr, fx.ErrUnsupportedCurrency) {
+						resp.Errors[code] = fmt.Sprintf("The rate provider does not support %s to %s.", code, settings.Currency)
+					} else {
+						resp.Errors[code] = fmt.Sprintf("The exchange rate for %s to %s is unavailable.", code, settings.Currency)
+					}
+				}
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(resp); err != nil {
+		http.Error(w, "The server failed to encode exchange rates.", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
 }
 
 // isRequestAdmin checks whether the request authenticates as an administrator.
@@ -288,44 +367,188 @@ func (ws *webServer) handleUpdatePost(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		noteText := strings.TrimSpace(r.PostFormValue("note"))
+		rawNoteText := strings.TrimSpace(r.PostFormValue("note"))
 		rawAdjustments := make(map[int64]string)
-		adjustments := make(map[int64]int64)
+		rawCurrencies := make(map[int64]string)
+		var invalidID bool
+
 		for key, values := range r.PostForm {
-			if !strings.HasPrefix(key, "balance_adjust_") {
+			if len(values) == 0 {
 				continue
 			}
-			if len(values) == 0 {
+			if strings.HasPrefix(key, "balance_currency_") {
+				val := strings.TrimSpace(values[0])
+				if val == "" {
+					continue
+				}
+				idStr := strings.TrimPrefix(key, "balance_currency_")
+				if kidID, err := strconv.ParseInt(idStr, 10, 64); err == nil {
+					rawCurrencies[kidID] = strings.ToUpper(val)
+				}
+				continue
+			}
+			if !strings.HasPrefix(key, "balance_adjust_") {
 				continue
 			}
 			val := strings.TrimSpace(values[0])
 			if val == "" {
 				continue
 			}
-
 			idStr := strings.TrimPrefix(key, "balance_adjust_")
 			kidID, err := strconv.ParseInt(idStr, 10, 64)
 			if err != nil {
-				ws.respondHomeError(w, r, http.StatusBadRequest, "The request contains an invalid child account identifier.", noteCount, noteText, rawAdjustments)
-				return
+				invalidID = true
+				continue
 			}
 			rawAdjustments[kidID] = val
+		}
 
-			diff, err := money.ParseAmount(val)
+		if invalidID {
+			ws.respondHomeError(w, r, http.StatusBadRequest, "The request contains an invalid child account identifier.", noteCount, rawNoteText, rawAdjustments, rawCurrencies)
+			return
+		}
+
+		kidIDs := make([]int64, 0, len(rawAdjustments))
+		for kidID := range rawAdjustments {
+			kidIDs = append(kidIDs, kidID)
+		}
+		sort.Slice(kidIDs, func(i, j int) bool { return kidIDs[i] < kidIDs[j] })
+
+		parsedRaw := make(map[int64]int64, len(rawAdjustments))
+		hasCurrencyField := false
+		for _, kidID := range kidIDs {
+			diff, err := money.ParseAmount(rawAdjustments[kidID])
 			if err != nil {
-				ws.respondHomeError(w, r, http.StatusBadRequest, fmt.Sprintf("The request contains an invalid adjustment amount: %v", err), noteCount, noteText, rawAdjustments)
+				ws.respondHomeError(w, r, http.StatusBadRequest, fmt.Sprintf("The request contains an invalid adjustment amount: %v", err), noteCount, rawNoteText, rawAdjustments, rawCurrencies)
 				return
 			}
-			adjustments[kidID] = diff
+			parsedRaw[kidID] = diff
+			if rawCurrencies[kidID] != "" {
+				hasCurrencyField = true
+			}
+		}
+
+		type conversionRecord struct {
+			kidID          int64
+			rawMinor       int64
+			sourceCurrency string
+			convertedMinor int64
+			targetCurrency string
+			rateValue      string
+		}
+
+		adjustments := make(map[int64]int64, len(parsedRaw))
+		var conversions []conversionRecord
+		var settings model.Settings
+		if hasCurrencyField {
+			var err error
+			settings, err = ws.store.Settings(r.Context())
+			if err != nil {
+				http.Error(w, "The server failed to load system settings.", http.StatusInternalServerError)
+				return
+			}
+			allowedSources := make(map[string]struct{})
+			for _, src := range settings.EffectiveSourceCurrencies() {
+				allowedSources[src] = struct{}{}
+			}
+			targetCurrency := strings.ToUpper(strings.TrimSpace(settings.Currency))
+			fetchedRates := make(map[string]fx.Rate)
+
+			for _, kidID := range kidIDs {
+				rawDiff := parsedRaw[kidID]
+				selectedCurrency := rawCurrencies[kidID]
+				if selectedCurrency == "" || selectedCurrency == targetCurrency {
+					adjustments[kidID] = rawDiff
+					continue
+				}
+				if _, ok := allowedSources[selectedCurrency]; !ok {
+					ws.respondHomeError(w, r, http.StatusBadRequest, fmt.Sprintf("The currency %s is not configured for conversion.", selectedCurrency), noteCount, rawNoteText, rawAdjustments, rawCurrencies)
+					return
+				}
+				rate, ok := fetchedRates[selectedCurrency]
+				if !ok {
+					if ws.rates == nil {
+						ws.respondHomeError(w, r, http.StatusServiceUnavailable, fmt.Sprintf("The exchange rate for %s to %s is unavailable.", selectedCurrency, settings.Currency), noteCount, rawNoteText, rawAdjustments, rawCurrencies)
+						return
+					}
+					var rateErr error
+					rate, rateErr = ws.rates.Rate(r.Context(), selectedCurrency, settings.Currency)
+					if rateErr != nil {
+						if errors.Is(rateErr, fx.ErrUnsupportedCurrency) {
+							ws.respondHomeError(w, r, http.StatusBadRequest, fmt.Sprintf("The rate provider does not support %s to %s.", selectedCurrency, settings.Currency), noteCount, rawNoteText, rawAdjustments, rawCurrencies)
+							return
+						}
+						ws.respondHomeError(w, r, http.StatusServiceUnavailable, fmt.Sprintf("The exchange rate for %s to %s is unavailable.", selectedCurrency, settings.Currency), noteCount, rawNoteText, rawAdjustments, rawCurrencies)
+						return
+					}
+					fetchedRates[selectedCurrency] = rate
+				}
+
+				convertedDiff, err := fx.ConvertMinorUnits(rawDiff, rate.Value)
+				if err != nil {
+					if errors.Is(err, money.ErrAmountOverflow) {
+						ws.respondHomeError(w, r, http.StatusBadRequest, "The balance adjustment overflows integer limits.", noteCount, rawNoteText, rawAdjustments, rawCurrencies)
+						return
+					}
+					ws.respondHomeError(w, r, http.StatusServiceUnavailable, fmt.Sprintf("The exchange rate for %s to %s is unavailable.", selectedCurrency, settings.Currency), noteCount, rawNoteText, rawAdjustments, rawCurrencies)
+					return
+				}
+
+				adjustments[kidID] = convertedDiff
+				conversions = append(conversions, conversionRecord{
+					kidID:          kidID,
+					rawMinor:       rawDiff,
+					sourceCurrency: selectedCurrency,
+					convertedMinor: convertedDiff,
+					targetCurrency: settings.Currency,
+					rateValue:      rate.Value,
+				})
+			}
+		} else {
+			for kidID, diff := range parsedRaw {
+				adjustments[kidID] = diff
+			}
+		}
+
+		noteText := rawNoteText
+		if len(conversions) > 0 {
+			loc, err := time.LoadLocation(settings.Timezone)
+			if err != nil {
+				loc = time.UTC
+			}
+			kids, err := ws.store.ListKids(r.Context(), loc)
+			if err != nil {
+				http.Error(w, "The server failed to load child accounts.", http.StatusInternalServerError)
+				return
+			}
+			kidNames := make(map[int64]string, len(kids))
+			for _, k := range kids {
+				kidNames[k.ID] = k.Name
+			}
+
+			lines := make([]string, 0, len(conversions))
+			for _, c := range conversions {
+				kidName := kidNames[c.kidID]
+				if kidName == "" {
+					kidName = fmt.Sprintf("Child %d", c.kidID)
+				}
+				lines = append(lines, fmt.Sprintf("%s: %s %s at %s = %s %s", kidName, money.FormatDelta(c.rawMinor), c.sourceCurrency, c.rateValue, money.FormatDelta(c.convertedMinor), c.targetCurrency))
+			}
+			conversionNote := strings.Join(lines, "\n")
+			if noteText == "" {
+				noteText = conversionNote
+			} else {
+				noteText = noteText + "\n" + conversionNote
+			}
 		}
 
 		if err := ws.store.RecordAdjustment(r.Context(), user.Username, noteText, adjustments, ws.nowFunc()); err != nil {
 			if errors.Is(err, store.ErrChildNotFound) || errors.Is(err, store.ErrNoChanges) {
-				ws.respondHomeError(w, r, http.StatusBadRequest, err.Error(), noteCount, noteText, rawAdjustments)
+				ws.respondHomeError(w, r, http.StatusBadRequest, err.Error(), noteCount, rawNoteText, rawAdjustments, rawCurrencies)
 				return
 			}
 			if errors.Is(err, money.ErrAmountOverflow) {
-				ws.respondHomeError(w, r, http.StatusBadRequest, "The balance adjustment overflows integer limits.", noteCount, noteText, rawAdjustments)
+				ws.respondHomeError(w, r, http.StatusBadRequest, "The balance adjustment overflows integer limits.", noteCount, rawNoteText, rawAdjustments, rawCurrencies)
 				return
 			}
 			http.Error(w, "The server failed to record the adjustment.", http.StatusInternalServerError)
@@ -524,14 +747,17 @@ func (ws *webServer) renderAdminDashboard(w http.ResponseWriter, r *http.Request
 
 	csrfToken := auth.EnsureCSRFToken(w, r)
 
+	sourceCodes, _ := model.ParseSourceCurrencies(settings.SourceCurrencies)
+
 	data := adminPageData{
-		PageTitle:     settings.PageTitle,
-		Settings:      settings,
-		Kids:          kidItems,
-		Users:         users,
-		StatusMessage: statusMsg,
-		ErrorMessage:  errMsg,
-		CSRFToken:     csrfToken,
+		PageTitle:             settings.PageTitle,
+		Settings:              settings,
+		SourceCurrenciesValue: strings.Join(sourceCodes, ", "),
+		Kids:                  kidItems,
+		Users:                 users,
+		StatusMessage:         statusMsg,
+		ErrorMessage:          errMsg,
+		CSRFToken:             csrfToken,
 	}
 
 	var buf bytes.Buffer
@@ -594,9 +820,17 @@ func (ws *webServer) handleAdminSettingsPost(w http.ResponseWriter, r *http.Requ
 			return
 		}
 
+		rawSources := strings.TrimSpace(r.PostFormValue("source_currencies"))
+		normalizedSources, err := model.NormalizeSourceCurrencies(rawSources)
+		if err != nil {
+			ws.respondAdminError(w, r, http.StatusBadRequest, err.Error())
+			return
+		}
+
 		newSettings := model.Settings{
 			PageTitle:                  strings.TrimSpace(r.PostFormValue("page_title")),
 			Currency:                   strings.TrimSpace(r.PostFormValue("currency")),
+			SourceCurrencies:           normalizedSources,
 			Timezone:                   strings.TrimSpace(r.PostFormValue("timezone")),
 			DefaultNoteCount:           defNotes,
 			MaxNoteCount:               maxNotes,

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -614,5 +615,161 @@ func TestAppRunSettingsLoadFailure(t *testing.T) {
 	logs := stderr.String()
 	if !strings.Contains(logs, "The application stopped with an error:") || !strings.Contains(logs, err.Error()) {
 		t.Fatalf("stderr does not contain settings error: %s", logs)
+	}
+}
+
+func TestAppRunEndToEndCurrencyConversion(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "fx_e2e.db")
+	ctx := context.Background()
+
+	loc, err := time.LoadLocation("Europe/Zurich")
+	if err != nil {
+		t.Fatalf("LoadLocation failed: %v", err)
+	}
+	now := time.Date(2026, time.November, 26, 12, 0, 0, 0, loc)
+
+	// Start a mock Frankfurter server.
+	fxServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("base") == "USD" && r.URL.Query().Get("symbols") == "CHF" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"amount":1.0,"base":"USD","date":"2026-11-26","rates":{"CHF":0.8850}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer fxServer.Close()
+
+	// Pre-seed user and child account.
+	st, err := store.Open(ctx, dbPath, model.Settings{
+		PageTitle:        "FX Bank",
+		Currency:         "CHF",
+		SourceCurrencies: "USD",
+		Timezone:         "Europe/Zurich",
+		DefaultNoteCount: 20,
+		MaxNoteCount:     500,
+		AllowanceAuthor:  "system",
+	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	if _, err := st.CreateUser(ctx, "parent", true); err != nil {
+		st.Close()
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+	kid, err := st.CreateKid(ctx, "Alice", 1000, 0, now, "parent", 0, 0, now)
+	if err != nil {
+		st.Close()
+		t.Fatalf("CreateKid failed: %v", err)
+	}
+	st.Close()
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addrChan := make(chan string, 1)
+	factory := &testListenerFactory{addrChan: addrChan}
+
+	var stdout, stderr bytes.Buffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runWithDeps(runCtx, []string{
+			"--db_path", dbPath,
+			"--fx_api_url", fxServer.URL,
+			"--fx_cache_ttl", "1h",
+		}, func(string) string { return "" }, &stdout, &stderr, factory, func() time.Time { return now })
+	}()
+
+	var addr string
+	select {
+	case addr = <-addrChan:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for listener address")
+	}
+
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. Fetch GET / to get a CSRF cookie and verify the currency selector renders.
+	homeResp, err := client.Get(fmt.Sprintf("http://%s/", addr))
+	if err != nil {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	homeBody, _ := io.ReadAll(homeResp.Body)
+	var csrfCookie *http.Cookie
+	for _, c := range homeResp.Cookies() {
+		if c.Name == "moneytracker_csrf" {
+			csrfCookie = c
+			break
+		}
+	}
+	homeResp.Body.Close()
+	if csrfCookie == nil {
+		t.Fatal("missing CSRF cookie on GET /")
+	}
+	if !strings.Contains(string(homeBody), `name="balance_currency_1"`) {
+		t.Errorf("GET / missing currency selector")
+	}
+
+	// 2. Fetch GET /rates and verify the live rate JSON.
+	ratesResp, err := client.Get(fmt.Sprintf("http://%s/rates", addr))
+	if err != nil {
+		t.Fatalf("GET /rates failed: %v", err)
+	}
+	ratesBody, _ := io.ReadAll(ratesResp.Body)
+	ratesResp.Body.Close()
+	if ratesResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /rates status = %d, want 200", ratesResp.StatusCode)
+	}
+	if !strings.Contains(string(ratesBody), `"USD":{"rate":"0.885","date":"2026-11-26"}`) {
+		t.Fatalf("unexpected /rates body: %s", string(ratesBody))
+	}
+
+	// 3. Submit POST /update in USD and verify the converted CHF balance and audit note.
+	form := url.Values{
+		"csrf_token":                             {csrfCookie.Value},
+		"note":                                   {"Book purchase"},
+		fmt.Sprintf("balance_adjust_%d", kid.ID): {"-10.00"},
+		fmt.Sprintf("balance_currency_%d", kid.ID): {"USD"},
+	}
+	postReq, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/update", addr), strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatalf("create POST request failed: %v", err)
+	}
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.Header.Set("X-Webauth-User", "parent")
+	postReq.AddCookie(csrfCookie)
+
+	postResp, err := client.Do(postReq)
+	if err != nil {
+		t.Fatalf("POST /update failed: %v", err)
+	}
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /update status = %d, want 303", postResp.StatusCode)
+	}
+
+	// 4. Reload GET / and verify updated CHF balance (10.00 - 8.85 = 1.15 CHF) and conversion note.
+	afterResp, err := client.Get(fmt.Sprintf("http://%s/", addr))
+	if err != nil {
+		t.Fatalf("GET / after update failed: %v", err)
+	}
+	afterBodyBytes, _ := io.ReadAll(afterResp.Body)
+	afterResp.Body.Close()
+	afterBody := string(afterBodyBytes)
+	if !strings.Contains(afterBody, "1.15 CHF") {
+		t.Errorf("expected updated balance 1.15 CHF, got:\n%s", afterBody)
+	}
+	if !strings.Contains(afterBody, "Alice: - 10.00 USD at 0.885 = - 8.85 CHF") {
+		t.Errorf("expected conversion audit note, got:\n%s", afterBody)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("runWithDeps returned error: %v", err)
 	}
 }

@@ -482,3 +482,91 @@ func TestParseCalendarDateDSTSpringForward(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceCurrenciesParsingAndValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty disables conversion", raw: "", want: ""},
+		{name: "single uppercase", raw: "USD", want: "USD"},
+		{name: "single lowercase normalized", raw: "usd", want: "USD"},
+		{name: "multiple with spaces", raw: " usd , eur , GBP ", want: "USD,EUR,GBP"},
+		{name: "blank spaces rejected", raw: "   ", wantErr: true},
+		{name: "trailing comma rejected", raw: "USD,", wantErr: true},
+		{name: "empty middle item rejected", raw: "USD,,EUR", wantErr: true},
+		{name: "too short rejected", raw: "US", wantErr: true},
+		{name: "too long rejected", raw: "USDD", wantErr: true},
+		{name: "digit rejected", raw: "US1", wantErr: true},
+		{name: "duplicate rejected", raw: "USD,eur,usd", wantErr: true},
+		{name: "control char rejected", raw: "USD\n", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeSourceCurrencies(tc.raw)
+			if tc.wantErr {
+				if !errors.Is(err, errInvalidSettings) {
+					t.Fatalf("NormalizeSourceCurrencies(%q) err = %v, want errInvalidSettings", tc.raw, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NormalizeSourceCurrencies(%q) unexpected error: %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("NormalizeSourceCurrencies(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSettingsEffectiveSourceCurrenciesAndValidation(t *testing.T) {
+	base := Settings{
+		PageTitle:        "Money Tracker",
+		Currency:         "CHF",
+		SourceCurrencies: "USD,EUR,CHF",
+		Timezone:         "Europe/Zurich",
+		DefaultNoteCount: 20,
+		MaxNoteCount:     500,
+		AllowanceAuthor:  "system",
+	}
+
+	if err := ValidateSettings(base); err != nil {
+		t.Fatalf("ValidateSettings unexpected error: %v", err)
+	}
+
+	got := base.EffectiveSourceCurrencies()
+	if len(got) != 2 || got[0] != "USD" || got[1] != "EUR" {
+		t.Fatalf("EffectiveSourceCurrencies = %v, want [USD EUR]", got)
+	}
+
+	onlySame := base
+	onlySame.Currency = "USD"
+	onlySame.SourceCurrencies = "USD"
+	if eff := onlySame.EffectiveSourceCurrencies(); eff != nil {
+		t.Fatalf("EffectiveSourceCurrencies when source equals target = %v, want nil", eff)
+	}
+
+	nonISOTarget := base
+	nonISOTarget.Currency = "Fr."
+	nonISOTarget.SourceCurrencies = "USD"
+	if err := ValidateSettings(nonISOTarget); !errors.Is(err, errInvalidSettings) {
+		t.Fatalf("ValidateSettings with non-ISO target and sources err = %v, want errInvalidSettings", err)
+	}
+
+	nonISOTargetNoSources := base
+	nonISOTargetNoSources.Currency = "Fr."
+	nonISOTargetNoSources.SourceCurrencies = ""
+	if err := ValidateSettings(nonISOTargetNoSources); err != nil {
+		t.Fatalf("ValidateSettings with non-ISO target and empty sources unexpected error: %v", err)
+	}
+
+	paddedSources := base
+	paddedSources.SourceCurrencies = " USD "
+	if err := ValidateSettings(paddedSources); !errors.Is(err, errInvalidSettings) {
+		t.Fatalf("ValidateSettings with padded source currencies err = %v, want errInvalidSettings", err)
+	}
+}

@@ -292,6 +292,7 @@ func (s *Store) initSchema(ctx context.Context, def model.Settings) error {
 	defaultSettings := map[string]string{
 		"page_title":                   def.PageTitle,
 		"currency":                     def.Currency,
+		"source_currencies":            def.SourceCurrencies,
 		"timezone":                     def.Timezone,
 		"default_note_count":           strconv.Itoa(def.DefaultNoteCount),
 		"max_note_count":               strconv.Itoa(def.MaxNoteCount),
@@ -346,6 +347,7 @@ func (s *Store) Settings(ctx context.Context) (model.Settings, error) {
 	set := model.Settings{
 		PageTitle:                  vals["page_title"],
 		Currency:                   vals["currency"],
+		SourceCurrencies:           vals["source_currencies"],
 		Timezone:                   vals["timezone"],
 		DefaultNoteCount:           defNotes,
 		MaxNoteCount:               maxNotes,
@@ -387,6 +389,7 @@ func (s *Store) UpdateSettings(ctx context.Context, set model.Settings) error {
 	kvs := [][2]string{
 		{"page_title", set.PageTitle},
 		{"currency", set.Currency},
+		{"source_currencies", set.SourceCurrencies},
 		{"timezone", set.Timezone},
 		{"default_note_count", strconv.Itoa(set.DefaultNoteCount)},
 		{"max_note_count", strconv.Itoa(set.MaxNoteCount)},

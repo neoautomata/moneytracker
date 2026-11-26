@@ -48,10 +48,41 @@
           {{else}}
           <div class="balance-grid">
             {{range .Kids}}
+            {{$selectedCurrency := index $.AdjustCurrencies .ID}}
             <div class="kid-card">
               <div class="kid-name">{{.Name}}</div>
               <div class="balance">{{renderBal .Balance}} {{$.Currency}}</div>
               <div>
+                {{if $.SourceCurrencies}}
+                <label for="balance_adjust_{{.ID}}">Adjustment</label>
+                <div class="adjust-row">
+                  <input
+                    type="text"
+                    id="balance_adjust_{{.ID}}"
+                    class="adjust-input"
+                    name="balance_adjust_{{.ID}}"
+                    value="{{index $.AdjustValues .ID}}"
+                    inputmode="decimal"
+                    autocomplete="off"
+                    placeholder="+0.00 or -0.00"
+                    aria-label="Adjust balance for {{.Name}}"
+                    data-kid-id="{{.ID}}"
+                  >
+                  <select
+                    id="balance_currency_{{.ID}}"
+                    class="currency-select"
+                    name="balance_currency_{{.ID}}"
+                    aria-label="Currency for {{.Name}}"
+                    data-kid-id="{{.ID}}"
+                  >
+                    <option value="{{$.Currency}}"{{if or (eq $selectedCurrency "") (eq $selectedCurrency $.Currency)}} selected{{end}}>{{$.Currency}}</option>
+                    {{range $.SourceCurrencies}}
+                    <option value="{{.}}"{{if eq $selectedCurrency .}} selected{{end}}>{{.}}</option>
+                    {{end}}
+                  </select>
+                </div>
+                <div id="conversion_preview_{{.ID}}" class="conversion-preview" aria-live="polite" hidden></div>
+                {{else}}
                 <label for="balance_adjust_{{.ID}}">Adjustment ({{$.Currency}})</label>
                 <input
                   type="text"
@@ -64,6 +95,7 @@
                   placeholder="+0.00 or -0.00"
                   aria-label="Adjust balance for {{.Name}}"
                 >
+                {{end}}
               </div>
             </div>
             {{end}}
@@ -143,6 +175,189 @@
 
     const updateForm = document.getElementById('updateForm');
     const authStatus = document.getElementById('authStatus');
+    {{if .SourceCurrencies}}
+    (function initCurrencyPreview() {
+      const targetCurrency = {{.Currency}};
+      const minInt64 = -(1n << 63n);
+      const maxInt64 = (1n << 63n) - 1n;
+      let ratesState = { status: 'idle', rates: {}, errors: {} };
+      let ratesPromise = null;
+
+      function parseMinorUnits(raw) {
+        const match = /^([+-])?(\d+)(?:\.(\d{1,2}))?$/.exec(raw.trim());
+        if (!match) return null;
+        const negative = match[1] === '-';
+        const whole = BigInt(match[2]);
+        const fracStr = match[3] || '';
+        const frac = fracStr.length === 0 ? 0n : fracStr.length === 1 ? BigInt(fracStr) * 10n : BigInt(fracStr);
+        const absVal = whole * 100n + frac;
+        const signed = negative ? -absVal : absVal;
+        if (signed < minInt64 || signed > maxInt64) return null;
+        return signed;
+      }
+
+      function convertMinorUnits(minor, rateStr) {
+        if (!/^\d+(?:\.\d+)?$/.test(rateStr)) return null;
+        const parts = rateStr.split('.');
+        const intPart = parts[0];
+        const fracPart = parts[1] || '';
+        const rateInt = BigInt(intPart + fracPart);
+        if (rateInt <= 0n) return null;
+        if (minor === 0n) return 0n;
+        const scale = 10n ** BigInt(fracPart.length);
+        const negative = minor < 0n;
+        const absMinor = negative ? -minor : minor;
+        const num = absMinor * rateInt;
+        let q = num / scale;
+        const rem = num % scale;
+        if (rem * 2n >= scale) {
+          q += 1n;
+        }
+        const result = negative ? -q : q;
+        if (result < minInt64 || result > maxInt64) return null;
+        return result;
+      }
+
+      function formatDelta(minor) {
+        const negative = minor < 0n;
+        const absVal = negative ? -minor : minor;
+        const whole = absVal / 100n;
+        const cents = (absVal % 100n).toString().padStart(2, '0');
+        return (negative ? '- ' : '+ ') + whole.toString() + '.' + cents;
+      }
+
+      function setPreviewMessage(el, text, isError) {
+        el.className = isError ? 'conversion-preview conversion-preview-error' : 'conversion-preview';
+        el.textContent = text;
+      }
+
+      function updatePreview(kidId) {
+        const input = document.getElementById('balance_adjust_' + kidId);
+        const select = document.getElementById('balance_currency_' + kidId);
+        const preview = document.getElementById('conversion_preview_' + kidId);
+        if (!input || !select || !preview) return;
+
+        const selectedCurrency = select.value;
+        if (!selectedCurrency || selectedCurrency === targetCurrency) {
+          preview.hidden = true;
+          preview.textContent = '';
+          preview.className = 'conversion-preview';
+          return;
+        }
+
+        preview.hidden = false;
+
+        if (ratesState.status === 'idle' || ratesState.status === 'loading') {
+          setPreviewMessage(preview, 'Loading exchange rate...', false);
+          if (ratesState.status === 'idle') {
+            loadRates(false);
+          }
+          return;
+        }
+
+        if (ratesState.status === 'error') {
+          setPreviewMessage(preview, 'The exchange rate for ' + selectedCurrency + ' to ' + targetCurrency + ' is unavailable.', true);
+          return;
+        }
+
+        if (ratesState.errors && ratesState.errors[selectedCurrency]) {
+          setPreviewMessage(preview, ratesState.errors[selectedCurrency], true);
+          return;
+        }
+
+        const entry = ratesState.rates && ratesState.rates[selectedCurrency];
+        if (!entry || !entry.rate) {
+          setPreviewMessage(preview, 'The exchange rate for ' + selectedCurrency + ' to ' + targetCurrency + ' is unavailable.', true);
+          return;
+        }
+
+        const rateHint = '1 ' + selectedCurrency + ' = ' + entry.rate + ' ' + targetCurrency + (entry.date ? ' (' + entry.date + ')' : '');
+        const rawVal = input.value.trim();
+        if (rawVal === '') {
+          setPreviewMessage(preview, rateHint, false);
+          return;
+        }
+
+        const minor = parseMinorUnits(rawVal);
+        if (minor === null) {
+          setPreviewMessage(preview, 'Enter a valid amount with up to two decimal places.', true);
+          return;
+        }
+
+        const converted = convertMinorUnits(minor, entry.rate);
+        if (converted === null) {
+          setPreviewMessage(preview, 'The converted amount exceeds integer limits.', true);
+          return;
+        }
+
+        preview.className = 'conversion-preview';
+        preview.textContent = '';
+        const valSpan = document.createElement('span');
+        valSpan.className = 'conversion-preview-value';
+        valSpan.textContent = '= ' + formatDelta(converted) + ' ' + targetCurrency;
+        const rateText = document.createTextNode(' (' + rateHint + ')');
+        preview.appendChild(valSpan);
+        preview.appendChild(rateText);
+      }
+
+      function updateAllPreviews() {
+        document.querySelectorAll('select.currency-select').forEach((select) => {
+          if (select.dataset.kidId) {
+            updatePreview(select.dataset.kidId);
+          }
+        });
+      }
+
+      async function loadRates(force) {
+        if (ratesPromise && !force) {
+          return ratesPromise;
+        }
+        if (ratesState.status === 'loaded' && !force) {
+          return;
+        }
+        ratesState = { status: 'loading', rates: {}, errors: {} };
+        updateAllPreviews();
+        ratesPromise = (async () => {
+          try {
+            const response = await fetch('/rates', {
+              headers: { 'Accept': 'application/json' }
+            });
+            if (!response.ok) {
+              throw new Error('HTTP ' + response.status);
+            }
+            const data = await response.json();
+            ratesState = {
+              status: 'loaded',
+              rates: data.rates || {},
+              errors: data.errors || {}
+            };
+          } catch (err) {
+            ratesState = { status: 'error', rates: {}, errors: {} };
+          } finally {
+            ratesPromise = null;
+            updateAllPreviews();
+          }
+        })();
+        return ratesPromise;
+      }
+
+      document.querySelectorAll('input.adjust-input[data-kid-id]').forEach((input) => {
+        input.addEventListener('input', () => updatePreview(input.dataset.kidId));
+      });
+      document.querySelectorAll('select.currency-select[data-kid-id]').forEach((select) => {
+        select.addEventListener('change', () => {
+          if (ratesState.status === 'error') {
+            loadRates(true);
+          } else {
+            updatePreview(select.dataset.kidId);
+          }
+        });
+      });
+
+      updateAllPreviews();
+      loadRates(false);
+    })();
+    {{end}}
     if (updateForm) {
       updateForm.addEventListener('submit', async function(event) {
         event.preventDefault();

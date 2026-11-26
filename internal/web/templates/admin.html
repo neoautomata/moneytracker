@@ -47,6 +47,11 @@
             <input type="text" id="currency" name="currency" value="{{.Settings.Currency}}" required>
           </div>
           <div class="form-group">
+            <label for="source_currencies">Source Currencies</label>
+            <input type="text" id="source_currencies" name="source_currencies" value="{{.SourceCurrenciesValue}}" placeholder="USD, EUR">
+            <p class="help-text">Enter comma-separated 3-letter ISO currency codes to convert into {{.Settings.Currency}}. Leave empty to disable conversion.</p>
+          </div>
+          <div class="form-group">
             <label for="timezone">Timezone</label>
             <input type="text" id="timezone" name="timezone" value="{{.Settings.Timezone}}" required>
             <p class="help-text">Use an IANA timezone name such as Europe/Zurich or UTC.</p>

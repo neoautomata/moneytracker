@@ -16,6 +16,7 @@ import (
 	"tailscale.com/tsnet"
 
 	"github.com/neoautomata/moneytracker/internal/config"
+	"github.com/neoautomata/moneytracker/internal/fx"
 	"github.com/neoautomata/moneytracker/internal/store"
 	"github.com/neoautomata/moneytracker/internal/web"
 )
@@ -138,7 +139,8 @@ func runServer(ctx context.Context, cfg config.Config, logger *log.Logger, facto
 		}
 	}()
 
-	handler := web.NewHandler(st, cfg.AuthHeader, cfg.TrustedProxies, nowFunc, logger)
+	fxClient := fx.NewClient(cfg.FXAPIURL, cfg.FXCacheTTL, nil, nowFunc)
+	handler := web.NewHandler(st, cfg.AuthHeader, cfg.TrustedProxies, nowFunc, logger, fxClient)
 	srv := &http.Server{
 		Handler:      handler,
 		ReadTimeout:  cfg.ReadTimeout,

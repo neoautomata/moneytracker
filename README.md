@@ -25,6 +25,7 @@ The repository uses the standard Go layout:
 - `internal/app`: Connects configuration, storage, web handlers, background timers, and network listeners.
 - `internal/auth`: Authenticates proxy requests and checks CSRF tokens.
 - `internal/config`: Parses and checks command flags and environment variables.
+- `internal/fx`: Fetches, caches, and applies currency exchange rates with exact rational arithmetic.
 - `internal/model`: Defines domain entities and rules for accounts, notes, and settings.
 - `internal/money`: Parses and formats 64-bit integers for currency values.
 - `internal/store`: Manages SQLite schema initialization, persistence, and allowance payouts.
@@ -119,6 +120,9 @@ Environment variables take precedence over default settings.
 | `--trusted_proxies` | `MONEYTRACKER_TRUSTED_PROXIES` | Empty | Comma-separated list of trusted proxy CIDRs |
 | `--timezone` | `MONEYTRACKER_TIMEZONE` | `Europe/Zurich` | Timezone for display and scheduling |
 | `--currency` | `MONEYTRACKER_CURRENCY` | `CHF` | Currency label for ledger entries |
+| `--source_currencies` | `MONEYTRACKER_SOURCE_CURRENCIES` | `USD` | Comma-separated list of source currency codes for conversion |
+| `--fx_api_url` | `MONEYTRACKER_FX_API_URL` | `https://api.frankfurter.dev/v1/latest` | Exchange rate API endpoint URL |
+| `--fx_cache_ttl` | `MONEYTRACKER_FX_CACHE_TTL` | `1h` | Cache duration for fetched exchange rates |
 | `--page_title` | `MONEYTRACKER_PAGE_TITLE` | `Money Tracker` | Title for the web page |
 | `--default_note_count` | `MONEYTRACKER_DEFAULT_NOTE_COUNT` | `20` | Default number of notes to display |
 | `--max_note_count` | `MONEYTRACKER_MAX_NOTE_COUNT` | `500` | Maximum number of notes that a query permits |
@@ -199,6 +203,18 @@ The server rejects partial or invalid calendar dates.
 When a child reaches their birthday, the server increases the child allowance by `--birthday_increment`.
 When a birthday and a monthly allowance occur on the same day, the server applies the birthday increase first.
 The server records an audit note for each birthday increase.
+
+### Currency Conversion
+
+You can configure one or more source currencies with `--source_currencies` or in `/admin`.
+The target currency is always the configured stored currency (`--currency`).
+Leave source currencies empty to disable conversion.
+
+When source currencies exist, each child adjustment input displays a currency selector.
+The browser loads cached rates from `GET /rates` and displays a live preview before you save.
+The server fetches exchange rates from the configured Frankfurter-compatible API (`--fx_api_url`) and caches each rate for `--fx_cache_ttl`.
+When you save a foreign currency adjustment, the server converts the amount with exact rational arithmetic and half-away-from-zero rounding.
+The server appends the original amount, source currency, and exchange rate to the audit note.
 
 ### Reverse Proxy Configuration
 

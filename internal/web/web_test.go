@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/neoautomata/moneytracker/internal/auth"
+	"github.com/neoautomata/moneytracker/internal/fx"
 	"github.com/neoautomata/moneytracker/internal/model"
 	"github.com/neoautomata/moneytracker/internal/money"
 	"github.com/neoautomata/moneytracker/internal/store"
@@ -214,13 +216,13 @@ func (m *mockStore) BootstrapFirstAdmin(ctx context.Context, username string) (b
 }
 
 func newTestHandler(ds DataStore, authHeader string, trustedProxies []netip.Prefix) http.Handler {
-	return NewHandler(ds, authHeader, trustedProxies, nil, nil)
+	return NewHandler(ds, authHeader, trustedProxies, nil, nil, nil)
 }
 
 func newTestWeb(ms *mockStore) http.Handler {
 	return NewHandler(ms, "X-Webauth-User", nil, func() time.Time {
 		return time.Date(2026, time.April, 1, 12, 0, 0, 0, time.UTC)
-	}, log.New(&bytes.Buffer{}, "", 0))
+	}, log.New(&bytes.Buffer{}, "", 0), nil)
 }
 
 // postAdminForm sends a POST form as an authenticated administrator with a CSRF token.
@@ -1225,7 +1227,7 @@ func TestRealSQLiteBirthdayAllowanceIntegration(t *testing.T) {
 		return simulatedTime
 	}
 
-	handler := NewHandler(st, "X-Webauth-User", nil, nowFunc, nil)
+	handler := NewHandler(st, "X-Webauth-User", nil, nowFunc, nil, nil)
 	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 	// 1. Update settings with a birthday allowance increment.
@@ -1909,7 +1911,7 @@ func TestAutomaticProxyHeaderZeroAdminFlow(t *testing.T) {
 	}
 
 	var logBuf bytes.Buffer
-	handler := NewHandler(st, "X-Webauth-User", []netip.Prefix{trustedPrefix}, nil, log.New(&logBuf, "", 0))
+	handler := NewHandler(st, "X-Webauth-User", []netip.Prefix{trustedPrefix}, nil, log.New(&logBuf, "", 0), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/admin", nil)
 	req.Header.Set("X-Webauth-User", "proxyadmin")
@@ -2377,7 +2379,7 @@ func TestAdminKidsDSTSpringForward(t *testing.T) {
 			currentNow := tc.checkNow
 			handler := NewHandler(st, "X-Webauth-User", nil, func() time.Time {
 				return currentNow
-			}, log.New(&bytes.Buffer{}, "", 0))
+			}, log.New(&bytes.Buffer{}, "", 0), nil)
 
 			token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 			form := url.Values{
@@ -2457,7 +2459,7 @@ func TestAdminKidsDSTSpringForward(t *testing.T) {
 			t.Fatalf("CreateKid failed: %v", err)
 		}
 
-		handler := NewHandler(st, "X-Webauth-User", nil, func() time.Time { return now }, log.New(&bytes.Buffer{}, "", 0))
+		handler := NewHandler(st, "X-Webauth-User", nil, func() time.Time { return now }, log.New(&bytes.Buffer{}, "", 0), nil)
 		token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 		form := url.Values{
 			"csrf_token":     {token},
@@ -2479,4 +2481,315 @@ func TestAdminKidsDSTSpringForward(t *testing.T) {
 			t.Fatalf("unexpected updated child accounts: %+v", kids)
 		}
 	})
+}
+
+type mockRateProvider struct {
+	rates map[string]fx.Rate
+	errs  map[string]error
+}
+
+func (m *mockRateProvider) Rate(ctx context.Context, from, to string) (fx.Rate, error) {
+	key := strings.ToUpper(from) + "->" + strings.ToUpper(to)
+	if err, ok := m.errs[key]; ok {
+		return fx.Rate{}, err
+	}
+	if r, ok := m.rates[key]; ok {
+		return r, nil
+	}
+	return fx.Rate{}, fx.ErrRateUnavailable
+}
+
+func (m *mockRateProvider) Rates(ctx context.Context, sources []string, to string) (map[string]fx.Rate, map[string]error) {
+	rates := make(map[string]fx.Rate)
+	errs := make(map[string]error)
+	for _, src := range sources {
+		r, err := m.Rate(ctx, src, to)
+		if err != nil {
+			errs[src] = err
+		} else {
+			rates[src] = r
+		}
+	}
+	return rates, errs
+}
+
+func TestHomeRendersPerChildCurrencySelectorAndLivePreview(t *testing.T) {
+	ms := &mockStore{
+		homeData: store.HomeData{
+			Settings: model.Settings{
+				PageTitle:        "Money Tracker",
+				Currency:         "CHF",
+				SourceCurrencies: "USD,EUR",
+				Timezone:         "Europe/Zurich",
+				DefaultNoteCount: 20,
+				MaxNoteCount:     500,
+				AllowanceAuthor:  "system",
+			},
+			Kids: []model.Kid{
+				{ID: 1, Name: "Alice", Balance: 1000},
+				{ID: 2, Name: "Bob", Balance: 2000},
+			},
+		},
+	}
+
+	handler := newTestWeb(ms)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`name="balance_currency_1"`,
+		`name="balance_currency_2"`,
+		`id="conversion_preview_1"`,
+		`id="conversion_preview_2"`,
+		`<option value="CHF" selected>CHF</option>`,
+		`<option value="USD">USD</option>`,
+		`<option value="EUR">EUR</option>`,
+		`fetch('/rates'`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET / body missing %q", want)
+		}
+	}
+
+	// Hide currency selector when source currencies are empty.
+	ms.homeData.Settings.SourceCurrencies = ""
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/", nil))
+	if strings.Contains(rec2.Body.String(), "balance_currency_") {
+		t.Errorf("GET / unexpectedly rendered currency selector when source currencies are empty")
+	}
+}
+
+func TestRatesEndpoint(t *testing.T) {
+	ms := &mockStore{
+		homeData: store.HomeData{
+			Settings: model.Settings{
+				PageTitle:        "Money Tracker",
+				Currency:         "CHF",
+				SourceCurrencies: "USD,EUR,XYZ",
+				Timezone:         "Europe/Zurich",
+				DefaultNoteCount: 20,
+				MaxNoteCount:     500,
+				AllowanceAuthor:  "system",
+			},
+		},
+	}
+	provider := &mockRateProvider{
+		rates: map[string]fx.Rate{
+			"USD->CHF": {From: "USD", To: "CHF", Value: "0.885", Date: "2026-11-26"},
+		},
+		errs: map[string]error{
+			"EUR->CHF": fx.ErrRateUnavailable,
+			"XYZ->CHF": fx.ErrUnsupportedCurrency,
+		},
+	}
+
+	handler := NewHandler(ms, "X-Webauth-User", nil, nil, log.New(&bytes.Buffer{}, "", 0), provider)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/rates", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /rates status = %d, want 200", rec.Code)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+	}
+
+	var payload ratesResponseJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /rates JSON failed: %v", err)
+	}
+	if payload.Target != "CHF" {
+		t.Errorf("target = %q, want CHF", payload.Target)
+	}
+	if payload.Rates["USD"].Rate != "0.885" || payload.Rates["USD"].Date != "2026-11-26" {
+		t.Errorf("USD rate = %+v, want 0.885 on 2026-11-26", payload.Rates["USD"])
+	}
+	if !strings.Contains(payload.Errors["EUR"], "unavailable") {
+		t.Errorf("EUR error = %q, want unavailable message", payload.Errors["EUR"])
+	}
+	if !strings.Contains(payload.Errors["XYZ"], "does not support") {
+		t.Errorf("XYZ error = %q, want unsupported message", payload.Errors["XYZ"])
+	}
+}
+
+func TestUpdatePostCurrencyConversionAndAuditNote(t *testing.T) {
+	ms := &mockStore{
+		user: model.User{ID: 1, Username: "parent", IsAdmin: false},
+		homeData: store.HomeData{
+			Settings: model.Settings{
+				PageTitle:        "Money Tracker",
+				Currency:         "CHF",
+				SourceCurrencies: "USD,EUR",
+				Timezone:         "Europe/Zurich",
+				DefaultNoteCount: 20,
+				MaxNoteCount:     500,
+				AllowanceAuthor:  "system",
+			},
+			Kids: []model.Kid{
+				{ID: 1, Name: "Alice", Balance: 1000},
+				{ID: 2, Name: "Bob", Balance: 2000},
+				{ID: 3, Name: "Charlie", Balance: 500},
+			},
+		},
+		kids: []model.Kid{
+			{ID: 1, Name: "Alice", Balance: 1000},
+			{ID: 2, Name: "Bob", Balance: 2000},
+			{ID: 3, Name: "Charlie", Balance: 500},
+		},
+	}
+	provider := &mockRateProvider{
+		rates: map[string]fx.Rate{
+			"USD->CHF": {From: "USD", To: "CHF", Value: "0.885", Date: "2026-11-26"},
+			"EUR->CHF": {From: "EUR", To: "CHF", Value: "0.94", Date: "2026-11-26"},
+		},
+	}
+
+	handler := NewHandler(ms, "X-Webauth-User", nil, func() time.Time {
+		return time.Date(2026, time.November, 26, 12, 0, 0, 0, time.UTC)
+	}, log.New(&bytes.Buffer{}, "", 0), provider)
+
+	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	// Mixed currencies: Alice in USD, Bob in CHF, Charlie empty input with EUR selected (ignored).
+	form := url.Values{
+		"csrf_token":         {token},
+		"note":               {"Vacation gift"},
+		"balance_adjust_1":   {"10.00"},
+		"balance_currency_1": {"USD"},
+		"balance_adjust_2":   {"-5.00"},
+		"balance_currency_2": {"CHF"},
+		"balance_adjust_3":   {""},
+		"balance_currency_3": {"EUR"},
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/update", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Webauth-User", "parent")
+	req.Host = "localhost:8080"
+	req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: token})
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /update status = %d, want 303 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if ms.recordedAdjust[1] != 885 {
+		t.Errorf("Alice converted adjustment = %d, want 885", ms.recordedAdjust[1])
+	}
+	if ms.recordedAdjust[2] != -500 {
+		t.Errorf("Bob CHF adjustment = %d, want -500", ms.recordedAdjust[2])
+	}
+	if _, exists := ms.recordedAdjust[3]; exists {
+		t.Errorf("Charlie empty adjustment should not be recorded")
+	}
+	wantNote := "Vacation gift\nAlice: + 10.00 USD at 0.885 = + 8.85 CHF"
+	if ms.recordedNote != wantNote {
+		t.Errorf("recorded note = %q, want %q", ms.recordedNote, wantNote)
+	}
+
+	// Empty user note still records conversion details for multiple converted children.
+	form2 := url.Values{
+		"csrf_token":         {token},
+		"note":               {""},
+		"balance_adjust_1":   {"-1.00"},
+		"balance_currency_1": {"USD"},
+		"balance_adjust_2":   {"20.00"},
+		"balance_currency_2": {"EUR"},
+	}
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/update", strings.NewReader(form2.Encode()))
+	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req2.Header.Set("X-Webauth-User", "parent")
+	req2.Host = "localhost:8080"
+	req2.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: token})
+	handler.ServeHTTP(rec2, req2)
+
+	if rec2.Code != http.StatusSeeOther {
+		t.Fatalf("POST /update multi-currency status = %d, want 303", rec2.Code)
+	}
+	if ms.recordedAdjust[1] != -89 {
+		t.Errorf("Alice rounded -1.00 USD = %d, want -89", ms.recordedAdjust[1])
+	}
+	if ms.recordedAdjust[2] != 1880 {
+		t.Errorf("Bob 20.00 EUR = %d, want 1880", ms.recordedAdjust[2])
+	}
+	wantNote2 := "Alice: - 1.00 USD at 0.885 = - 0.89 CHF\nBob: + 20.00 EUR at 0.94 = + 18.80 CHF"
+	if ms.recordedNote != wantNote2 {
+		t.Errorf("recorded note2 = %q, want %q", ms.recordedNote, wantNote2)
+	}
+
+	// Reject unconfigured currency and preserve selected currencies on HTML error re-render.
+	badForm := url.Values{
+		"csrf_token":         {token},
+		"note":               {"Unconfigured"},
+		"balance_adjust_1":   {"10.00"},
+		"balance_currency_1": {"GBP"},
+		"balance_adjust_2":   {"5.00"},
+		"balance_currency_2": {"USD"},
+	}
+	recBad := httptest.NewRecorder()
+	reqBad := httptest.NewRequest(http.MethodPost, "/update", strings.NewReader(badForm.Encode()))
+	reqBad.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqBad.Header.Set("Accept", "text/html")
+	reqBad.Header.Set("X-Webauth-User", "parent")
+	reqBad.Host = "localhost:8080"
+	reqBad.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: token})
+	handler.ServeHTTP(recBad, reqBad)
+
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("POST /update unconfigured currency status = %d, want 400", recBad.Code)
+	}
+	if !strings.Contains(recBad.Body.String(), "The currency GBP is not configured for conversion.") {
+		t.Errorf("error body missing unconfigured currency message")
+	}
+	if !strings.Contains(recBad.Body.String(), `<option value="USD" selected>USD</option>`) {
+		t.Errorf("error body did not preserve Bob's USD currency selection")
+	}
+}
+
+func TestAdminSettingsSourceCurrencies(t *testing.T) {
+	ms := &mockStore{
+		user: model.User{ID: 1, Username: "admin", IsAdmin: true},
+	}
+	handler := newTestWeb(ms)
+	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	form := url.Values{
+		"csrf_token":                   {token},
+		"page_title":                   {"Money Tracker"},
+		"currency":                     {"CHF"},
+		"source_currencies":            {"usd, eur"},
+		"timezone":                     {"Europe/Zurich"},
+		"default_note_count":           {"20"},
+		"max_note_count":               {"500"},
+		"allowance_author":             {"system"},
+		"birthday_allowance_increment": {"0.00"},
+	}
+	rec := postAdminForm(t, handler, "/admin/settings", form, token)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /admin/settings valid sources status = %d, want 303", rec.Code)
+	}
+	if ms.settings.SourceCurrencies != "USD,EUR" {
+		t.Fatalf("saved SourceCurrencies = %q, want USD,EUR", ms.settings.SourceCurrencies)
+	}
+
+	// Reject invalid source currency list.
+	form.Set("source_currencies", "USD,invalid")
+	recBad := postAdminForm(t, handler, "/admin/settings", form, token)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("POST /admin/settings invalid source status = %d, want 400", recBad.Code)
+	}
+
+	// Reject non-ISO stored currency when source currencies exist.
+	form.Set("source_currencies", "USD")
+	form.Set("currency", "Fr.")
+	recNonISO := postAdminForm(t, handler, "/admin/settings", form, token)
+	if recNonISO.Code != http.StatusBadRequest {
+		t.Fatalf("POST /admin/settings non-ISO target status = %d, want 400", recNonISO.Code)
+	}
 }

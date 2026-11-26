@@ -65,11 +65,86 @@ type Note struct {
 type Settings struct {
 	PageTitle                  string
 	Currency                   string
+	SourceCurrencies           string
 	Timezone                   string
 	DefaultNoteCount           int
 	MaxNoteCount               int
 	AllowanceAuthor            string
 	BirthdayAllowanceIncrement int64
+}
+
+// ValidateCurrencyCode checks that code is a 3-letter uppercase ASCII ISO 4217 currency code.
+func ValidateCurrencyCode(code string) error {
+	if len(code) != 3 {
+		return fmt.Errorf("%w: currency code %q must use 3 uppercase letters", errInvalidSettings, code)
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < 'A' || code[i] > 'Z' {
+			return fmt.Errorf("%w: currency code %q must use 3 uppercase letters", errInvalidSettings, code)
+		}
+	}
+	return nil
+}
+
+// ParseSourceCurrencies splits, normalizes, and checks a comma-separated list of source currency codes.
+// An empty string returns nil with no error.
+func ParseSourceCurrencies(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, fmt.Errorf("%w: the source currencies value must not be blank", errInvalidSettings)
+	}
+	if hasControlOrNul(raw) {
+		return nil, fmt.Errorf("%w: the source currencies value contains control characters", errInvalidSettings)
+	}
+
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]struct{}, len(parts))
+	result := make([]string, 0, len(parts))
+	for _, part := range parts {
+		code := strings.ToUpper(strings.TrimSpace(part))
+		if code == "" {
+			return nil, fmt.Errorf("%w: the source currencies list contains an empty item", errInvalidSettings)
+		}
+		if err := ValidateCurrencyCode(code); err != nil {
+			return nil, err
+		}
+		if _, exists := seen[code]; exists {
+			return nil, fmt.Errorf("%w: currency code %q appears more than once", errInvalidSettings, code)
+		}
+		seen[code] = struct{}{}
+		result = append(result, code)
+	}
+	return result, nil
+}
+
+// NormalizeSourceCurrencies returns a canonical comma-separated list of uppercase currency codes.
+func NormalizeSourceCurrencies(raw string) (string, error) {
+	codes, err := ParseSourceCurrencies(raw)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(codes, ","), nil
+}
+
+// EffectiveSourceCurrencies returns configured source currencies that differ from the stored currency.
+func (s Settings) EffectiveSourceCurrencies() []string {
+	codes, err := ParseSourceCurrencies(s.SourceCurrencies)
+	if err != nil || len(codes) == 0 {
+		return nil
+	}
+	target := strings.ToUpper(strings.TrimSpace(s.Currency))
+	filtered := make([]string, 0, len(codes))
+	for _, code := range codes {
+		if code != target {
+			filtered = append(filtered, code)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	return filtered
 }
 
 // ValidateUsername checks username format rules.
@@ -152,6 +227,17 @@ func ValidateSettings(s Settings) error {
 	}
 	if err := validateSettingString(s.Currency, "currency"); err != nil {
 		return err
+	}
+	if s.SourceCurrencies != "" {
+		if s.SourceCurrencies != strings.TrimSpace(s.SourceCurrencies) {
+			return fmt.Errorf("%w: the source currencies value contains leading or trailing spaces", errInvalidSettings)
+		}
+		if _, err := ParseSourceCurrencies(s.SourceCurrencies); err != nil {
+			return err
+		}
+		if err := ValidateCurrencyCode(s.Currency); err != nil {
+			return fmt.Errorf("%w: the stored currency must use 3 uppercase letters when source currencies exist", errInvalidSettings)
+		}
 	}
 	if err := validateSettingString(s.AllowanceAuthor, "allowance author"); err != nil {
 		return err

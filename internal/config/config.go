@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -36,6 +37,9 @@ type Config struct {
 	TrustedProxies             []netip.Prefix
 	Timezone                   string
 	Currency                   string
+	SourceCurrencies           string
+	FXAPIURL                   string
+	FXCacheTTL                 time.Duration
 	PageTitle                  string
 	DefaultNoteCount           int
 	MaxNoteCount               int
@@ -54,6 +58,7 @@ func (c Config) DefaultSettings() model.Settings {
 	return model.Settings{
 		PageTitle:                  c.PageTitle,
 		Currency:                   c.Currency,
+		SourceCurrencies:           c.SourceCurrencies,
 		Timezone:                   c.Timezone,
 		DefaultNoteCount:           c.DefaultNoteCount,
 		MaxNoteCount:               c.MaxNoteCount,
@@ -80,6 +85,9 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	flagTrustedProxies := fs.String("trusted_proxies", "", "Comma-separated list of trusted proxy CIDRs")
 	flagTimezone := fs.String("timezone", "", "Timezone for initial settings")
 	flagCurrency := fs.String("currency", "", "Currency display symbol")
+	flagSourceCurrencies := fs.String("source_currencies", "", "Comma-separated list of source currency codes for conversion")
+	flagFXAPIURL := fs.String("fx_api_url", "", "Exchange rate API endpoint URL")
+	flagFXCacheTTL := fs.String("fx_cache_ttl", "", "Cache duration for exchange rates")
 	flagPageTitle := fs.String("page_title", "", "Title for the web page")
 	flagDefNotes := fs.String("default_note_count", "", "Default number of notes to display")
 	flagMaxNotes := fs.String("max_note_count", "", "Maximum number of notes that a query permits")
@@ -95,6 +103,11 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
+
+	flagSet := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		flagSet[f.Name] = true
+	})
 
 	cfg := Config{}
 
@@ -179,6 +192,32 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 
 	cfg.Currency = resolveVal(*flagCurrency, getenv("MONEYTRACKER_CURRENCY"), "CHF")
+
+	var rawSourceCurrencies string
+	if flagSet["source_currencies"] {
+		rawSourceCurrencies = *flagSourceCurrencies
+	} else {
+		rawSourceCurrencies = resolveVal("", getenv("MONEYTRACKER_SOURCE_CURRENCIES"), "USD")
+	}
+	if rawSourceCurrencies != "" {
+		normalizedSources, err := model.NormalizeSourceCurrencies(rawSourceCurrencies)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: source_currencies: %v", errInvalidConfig, err)
+		}
+		cfg.SourceCurrencies = normalizedSources
+	}
+
+	fxURLVal := resolveVal(*flagFXAPIURL, getenv("MONEYTRACKER_FX_API_URL"), "https://api.frankfurter.dev/v1/latest")
+	if err := validateHTTPURL(fxURLVal); err != nil {
+		return Config{}, fmt.Errorf("%w: fx_api_url: %v", errInvalidConfig, err)
+	}
+	cfg.FXAPIURL = strings.TrimSpace(fxURLVal)
+
+	fxCacheTTL, err := parsePositiveDuration(*flagFXCacheTTL, getenv("MONEYTRACKER_FX_CACHE_TTL"), "1h", "fx_cache_ttl")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.FXCacheTTL = fxCacheTTL
 
 	cfg.PageTitle = resolveVal(*flagPageTitle, getenv("MONEYTRACKER_PAGE_TITLE"), "Money Tracker")
 
@@ -268,6 +307,9 @@ Flags:
   --trusted_proxies string      Comma-separated list of trusted proxy CIDRs
   --timezone string             Timezone for display and scheduling (default: Europe/Zurich)
   --currency string             Currency display symbol (default: CHF)
+  --source_currencies string    Comma-separated list of source currency codes (default: USD)
+  --fx_api_url string           Exchange rate API endpoint URL (default: https://api.frankfurter.dev/v1/latest)
+  --fx_cache_ttl duration       Cache duration for exchange rates (default: 1h)
   --page_title string           Title for the web page (default: Money Tracker)
   --default_note_count int      Default number of notes to display (default: 20)
   --max_note_count int          Maximum number of notes that a query permits (default: 500)
@@ -299,6 +341,21 @@ func parsePositiveDuration(flagVal, envVal, defaultVal, field string) (time.Dura
 		return 0, fmt.Errorf("%w: %s must be a positive duration", errInvalidConfig, field)
 	}
 	return d, nil
+}
+
+func validateHTTPURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed != raw {
+		return errors.New("the URL must not be empty or contain surrounding spaces")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return err
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return errors.New("the URL must use http or https with a host")
+	}
+	return nil
 }
 
 func canonicalizePath(p string, expectDir bool) (string, error) {

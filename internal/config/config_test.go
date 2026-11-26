@@ -475,3 +475,68 @@ func TestWhitespaceConfigRejectionFromEnvAndFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceCurrenciesAndFXConfig(t *testing.T) {
+	validDB := filepath.Join(t.TempDir(), "fx.db")
+
+	// Defaults enable USD conversion with Frankfurter API and 1h TTL.
+	cfg, err := Parse([]string{"--db_path", validDB}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Parse defaults error: %v", err)
+	}
+	if cfg.SourceCurrencies != "USD" {
+		t.Errorf("default SourceCurrencies = %q, want USD", cfg.SourceCurrencies)
+	}
+	if cfg.FXAPIURL != "https://api.frankfurter.dev/v1/latest" {
+		t.Errorf("default FXAPIURL = %q, want Frankfurter URL", cfg.FXAPIURL)
+	}
+	if cfg.FXCacheTTL != time.Hour {
+		t.Errorf("default FXCacheTTL = %v, want 1h", cfg.FXCacheTTL)
+	}
+
+	// Explicit empty flag disables source currencies.
+	cfgDisabled, err := Parse([]string{"--db_path", validDB, "--source_currencies", ""}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Parse disabled source_currencies error: %v", err)
+	}
+	if cfgDisabled.SourceCurrencies != "" {
+		t.Errorf("disabled SourceCurrencies = %q, want empty", cfgDisabled.SourceCurrencies)
+	}
+
+	// Environment variables configure multiple source currencies and FX options.
+	env := map[string]string{
+		"MONEYTRACKER_DB_PATH":           validDB,
+		"MONEYTRACKER_SOURCE_CURRENCIES": "usd, eur, gbp",
+		"MONEYTRACKER_FX_API_URL":        "http://127.0.0.1:9000/latest",
+		"MONEYTRACKER_FX_CACHE_TTL":      "30m",
+	}
+	cfgEnv, err := Parse([]string{}, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Parse env FX error: %v", err)
+	}
+	if cfgEnv.SourceCurrencies != "USD,EUR,GBP" {
+		t.Errorf("env SourceCurrencies = %q, want USD,EUR,GBP", cfgEnv.SourceCurrencies)
+	}
+	if cfgEnv.FXAPIURL != "http://127.0.0.1:9000/latest" {
+		t.Errorf("env FXAPIURL = %q, want http://127.0.0.1:9000/latest", cfgEnv.FXAPIURL)
+	}
+	if cfgEnv.FXCacheTTL != 30*time.Minute {
+		t.Errorf("env FXCacheTTL = %v, want 30m", cfgEnv.FXCacheTTL)
+	}
+
+	// Reject invalid source currencies and FX options.
+	invalidCases := [][]string{
+		{"--db_path", validDB, "--source_currencies", "   "},
+		{"--db_path", validDB, "--source_currencies", "US"},
+		{"--db_path", validDB, "--source_currencies", "USD,USD"},
+		{"--db_path", validDB, "--fx_api_url", "ftp://example.com/rates"},
+		{"--db_path", validDB, "--fx_api_url", "not-a-url"},
+		{"--db_path", validDB, "--fx_cache_ttl", "0s"},
+		{"--db_path", validDB, "--fx_cache_ttl", "-5m"},
+	}
+	for _, args := range invalidCases {
+		if _, err := Parse(args, func(string) string { return "" }); !errors.Is(err, errInvalidConfig) {
+			t.Errorf("Parse(%v) err = %v, want errInvalidConfig", args, err)
+		}
+	}
+}
