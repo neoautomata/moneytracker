@@ -40,37 +40,37 @@
           <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
           <div class="form-group">
             <label for="page_title">Page Title</label>
-            <input type="text" id="page_title" name="page_title" value="{{.Settings.PageTitle}}" required>
+            <input type="text" id="page_title" name="page_title" value="{{.SettingsForm.PageTitle}}" maxlength="128" required>
           </div>
           <div class="form-group">
             <label for="currency">Currency</label>
-            <input type="text" id="currency" name="currency" value="{{.Settings.Currency}}" required>
+            <input type="text" id="currency" name="currency" value="{{.SettingsForm.Currency}}" maxlength="16" required>
           </div>
           <div class="form-group">
             <label for="source_currencies">Source Currencies</label>
-            <input type="text" id="source_currencies" name="source_currencies" value="{{.SourceCurrenciesValue}}" placeholder="USD, EUR">
-            <p class="help-text">Enter comma-separated 3-letter ISO currency codes to convert into {{.Settings.Currency}}. Leave empty to disable conversion.</p>
+            <input type="text" id="source_currencies" name="source_currencies" value="{{.SettingsForm.SourceCurrencies}}" placeholder="USD, EUR">
+            <p class="help-text">Enter ISO currency codes (3 letters each) separated by commas to convert to {{.Settings.Currency}}. Leave this field empty to disable conversion.</p>
           </div>
           <div class="form-group">
             <label for="timezone">Timezone</label>
-            <input type="text" id="timezone" name="timezone" value="{{.Settings.Timezone}}" required>
+            <input type="text" id="timezone" name="timezone" value="{{.SettingsForm.Timezone}}" maxlength="128" required>
             <p class="help-text">Use an IANA timezone name such as Europe/Zurich or UTC.</p>
           </div>
           <div class="form-group">
             <label for="default_note_count">Default Note Count</label>
-            <input type="number" id="default_note_count" name="default_note_count" value="{{.Settings.DefaultNoteCount}}" min="1" required>
+            <input type="number" id="default_note_count" name="default_note_count" value="{{.SettingsForm.DefaultNoteCount}}" min="1" max="10000" required>
           </div>
           <div class="form-group">
             <label for="max_note_count">Maximum Note Count</label>
-            <input type="number" id="max_note_count" name="max_note_count" value="{{.Settings.MaxNoteCount}}" min="1" max="10000" required>
+            <input type="number" id="max_note_count" name="max_note_count" value="{{.SettingsForm.MaxNoteCount}}" min="1" max="10000" required>
           </div>
           <div class="form-group">
             <label for="allowance_author">Allowance Author</label>
-            <input type="text" id="allowance_author" name="allowance_author" value="{{.Settings.AllowanceAuthor}}" required>
+            <input type="text" id="allowance_author" name="allowance_author" value="{{.SettingsForm.AllowanceAuthor}}" maxlength="128" required>
           </div>
           <div class="form-group">
             <label for="birthday_allowance_increment">Birthday Allowance Increment ({{.Settings.Currency}})</label>
-            <input type="text" id="birthday_allowance_increment" name="birthday_allowance_increment" value="{{renderBal .Settings.BirthdayAllowanceIncrement}}" inputmode="decimal" required>
+            <input type="text" id="birthday_allowance_increment" name="birthday_allowance_increment" value="{{.SettingsForm.BirthdayAllowanceIncrement}}" inputmode="decimal" required>
           </div>
           <button type="submit" class="btn-primary">Save Settings</button>
         </form>
@@ -104,16 +104,22 @@
                   <form action="/admin/kids/update" method="post" class="inline-edit-form">
                     <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
                     <input type="hidden" name="id" value="{{.ID}}">
-                    <input type="text" class="small" name="name" value="{{.Name}}" aria-label="Name for {{.Name}}" required>
-                    <input type="number" class="tiny" name="birthday_month" value="{{if .BirthdayMonth}}{{.BirthdayMonth}}{{end}}" placeholder="MM" min="1" max="12" aria-label="Birthday month for {{.Name}}">
-                    <input type="number" class="tiny" name="birthday_day" value="{{if .BirthdayDay}}{{.BirthdayDay}}{{end}}" placeholder="DD" min="1" max="31" aria-label="Birthday day for {{.Name}}">
-                    <input type="text" class="small" name="allowance" value="{{.Allowance}}" inputmode="decimal" aria-label="Allowance for {{.Name}}" required>
-                    <input type="date" class="small" name="last_allowance" value="{{.LastAllowance}}" aria-label="Last allowance date for {{.Name}}" required>
+                    <input type="text" class="small" name="name" value="{{.EditName}}" maxlength="128" aria-label="Name for {{.Name}}" required>
+                    <label class="inline-field-label">
+                      <span>Month</span>
+                      <input type="number" class="tiny" name="birthday_month" value="{{.EditBirthdayMonth}}" placeholder="MM" min="1" max="12" aria-label="Birthday month for {{.Name}}">
+                    </label>
+                    <label class="inline-field-label">
+                      <span>Day</span>
+                      <input type="number" class="tiny" name="birthday_day" value="{{.EditBirthdayDay}}" placeholder="DD" min="1" max="31" aria-label="Birthday day for {{.Name}}">
+                    </label>
+                    <input type="text" class="small" name="allowance" value="{{.EditAllowance}}" inputmode="decimal" aria-label="Allowance for {{.Name}}" required>
+                    <input type="date" class="small" name="last_allowance" value="{{.EditLastAllowance}}" aria-label="Last allowance date for {{.Name}}" required>
                     <button type="submit">Update</button>
                   </form>
                 </td>
                 <td>
-                  <form action="/admin/kids/delete" method="post" class="confirm-delete-form" data-confirm-title="Delete this child account?" data-confirm-target="{{.Name}}" onsubmit="return confirm('Delete this child account?');">
+                  <form action="/admin/kids/delete" method="post" class="confirm-delete-form" data-confirm-title="Delete this child account?" data-confirm-target="{{.Name}}">
                     <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
                     <input type="hidden" name="id" value="{{.ID}}">
                     <button type="submit" class="btn-danger">Delete</button>
@@ -128,33 +134,33 @@
         <p>No child accounts exist.</p>
         {{end}}
 
-        <details class="disclosure"{{if not .Kids}} open{{end}}>
+        <details class="disclosure"{{if .OpenAddKid}} open{{end}}>
           <summary>Add Child</summary>
           <form action="/admin/kids/create" method="post">
             <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
             <div class="form-group">
               <label for="kid_name">Name</label>
-              <input type="text" id="kid_name" name="name" required>
+              <input type="text" id="kid_name" name="name" value="{{.AddKid.Name}}" maxlength="128" required>
             </div>
             <div class="form-group">
               <label for="birthday_month">Birthday (optional)</label>
               <div class="field-row">
-                <input type="number" class="tiny" id="birthday_month" name="birthday_month" placeholder="MM" min="1" max="12" aria-label="Birthday month">
-                <input type="number" class="tiny" id="birthday_day" name="birthday_day" placeholder="DD" min="1" max="31" aria-label="Birthday day">
+                <input type="number" class="tiny" id="birthday_month" name="birthday_month" value="{{.AddKid.BirthdayMonth}}" placeholder="MM" min="1" max="12" aria-label="Birthday month">
+                <input type="number" class="tiny" id="birthday_day" name="birthday_day" value="{{.AddKid.BirthdayDay}}" placeholder="DD" min="1" max="31" aria-label="Birthday day">
               </div>
-              <p class="help-text">Enter month (1 to 12) and day (1 to 31), or leave both empty.</p>
+              <p class="help-text">Enter a month (1 to 12) and a day (1 to 31). Leave both fields empty to unset the birthday.</p>
             </div>
             <div class="form-group">
               <label for="initial_balance">Initial Balance ({{.Settings.Currency}})</label>
-              <input type="text" id="initial_balance" name="initial_balance" value="0.00" inputmode="decimal" required>
+              <input type="text" id="initial_balance" name="initial_balance" value="{{.AddKid.InitialBalance}}" inputmode="decimal" required>
             </div>
             <div class="form-group">
               <label for="kid_allowance">Allowance ({{.Settings.Currency}})</label>
-              <input type="text" id="kid_allowance" name="allowance" value="0.00" inputmode="decimal" required>
+              <input type="text" id="kid_allowance" name="allowance" value="{{.AddKid.Allowance}}" inputmode="decimal" required>
             </div>
             <div class="form-group">
               <label for="last_allowance">Last Allowance Date</label>
-              <input type="date" id="last_allowance" name="last_allowance" required>
+              <input type="date" id="last_allowance" name="last_allowance" value="{{.AddKid.LastAllowance}}" required>
             </div>
             <button type="submit" class="btn-primary">Add Child</button>
           </form>
@@ -193,7 +199,7 @@
                   </form>
                 </td>
                 <td>
-                  <form action="/admin/users/delete" method="post" class="inline confirm-delete-form" data-confirm-title="Delete this user account?" data-confirm-target="{{.Username}}" onsubmit="return confirm('Delete this user account?');">
+                  <form action="/admin/users/delete" method="post" class="inline confirm-delete-form" data-confirm-title="Delete this user account?" data-confirm-target="{{.Username}}">
                     <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
                     <input type="hidden" name="id" value="{{.ID}}">
                     <button type="submit" class="btn-danger">Delete</button>
@@ -208,17 +214,17 @@
         <p>No user accounts exist.</p>
         {{end}}
 
-        <details class="disclosure">
+        <details class="disclosure"{{if .OpenAddUser}} open{{end}}>
           <summary>Add User</summary>
           <form action="/admin/users/create" method="post">
             <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
             <div class="form-group">
               <label for="user_name">Username</label>
-              <input type="text" id="user_name" name="username" required>
+              <input type="text" id="user_name" name="username" value="{{.AddUser.Username}}" maxlength="128" required>
             </div>
             <div class="form-group">
               <label class="checkbox-label">
-                <input type="checkbox" name="is_admin" value="1">
+                <input type="checkbox" name="is_admin" value="1"{{if .AddUser.IsAdmin}} checked{{end}}>
                 <span>Administrator</span>
               </label>
             </div>
@@ -229,7 +235,7 @@
     </main>
   </div>
 
-  <dialog id="confirmDialog" class="confirm-dialog" aria-labelledby="confirmDialogTitle">
+  <dialog id="confirmDialog" class="confirm-dialog" aria-labelledby="confirmDialogTitle" aria-describedby="confirmDialogBody">
     <h2 id="confirmDialogTitle">Confirm Deletion</h2>
     <p id="confirmDialogBody"></p>
     <div class="dialog-actions">
@@ -238,8 +244,9 @@
     </div>
   </dialog>
 
-  <script>
+  <script nonce="{{.CSPNonce}}">
     const confirmDialog = document.getElementById('confirmDialog');
+    const deleteForms = document.querySelectorAll('form.confirm-delete-form');
     if (confirmDialog && typeof confirmDialog.showModal === 'function') {
       const dialogTitle = document.getElementById('confirmDialogTitle');
       const dialogBody = document.getElementById('confirmDialogBody');
@@ -247,8 +254,7 @@
       const submitBtn = document.getElementById('confirmDialogSubmit');
       let pendingForm = null;
 
-      document.querySelectorAll('form.confirm-delete-form').forEach((form) => {
-        form.onsubmit = null;
+      deleteForms.forEach((form) => {
         form.addEventListener('submit', (event) => {
           event.preventDefault();
           pendingForm = form;
@@ -257,7 +263,7 @@
           dialogTitle.textContent = title;
           dialogBody.textContent = target
             ? 'This permanently deletes "' + target + '".'
-            : 'This action cannot be undone.';
+            : 'You cannot undo this action.';
           submitBtn.textContent = target ? 'Delete ' + target : 'Delete';
           confirmDialog.showModal();
         });
@@ -268,6 +274,14 @@
         confirmDialog.close();
       });
 
+      confirmDialog.addEventListener('cancel', () => {
+        pendingForm = null;
+      });
+
+      confirmDialog.addEventListener('close', () => {
+        pendingForm = null;
+      });
+
       submitBtn.addEventListener('click', () => {
         const form = pendingForm;
         pendingForm = null;
@@ -275,6 +289,15 @@
         if (form) {
           form.submit();
         }
+      });
+    } else {
+      deleteForms.forEach((form) => {
+        form.addEventListener('submit', (event) => {
+          const title = form.dataset.confirmTitle || 'Confirm deletion';
+          if (!window.confirm(title)) {
+            event.preventDefault();
+          }
+        });
       });
     }
   </script>

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -215,12 +217,17 @@ func (m *mockStore) BootstrapFirstAdmin(ctx context.Context, username string) (b
 	return true, nil
 }
 
+var testTrustedProxies = []netip.Prefix{
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("127.0.0.1/32"),
+}
+
 func newTestHandler(ds DataStore, authHeader string, trustedProxies []netip.Prefix) http.Handler {
 	return NewHandler(ds, authHeader, trustedProxies, nil, nil, nil)
 }
 
 func newTestWeb(ms *mockStore) http.Handler {
-	return NewHandler(ms, "X-Webauth-User", nil, func() time.Time {
+	return NewHandler(ms, "X-Webauth-User", testTrustedProxies, func() time.Time {
 		return time.Date(2026, time.April, 1, 12, 0, 0, 0, time.UTC)
 	}, log.New(&bytes.Buffer{}, "", 0), nil)
 }
@@ -319,6 +326,22 @@ func TestXSSProtection(t *testing.T) {
 	}
 	if !strings.Contains(body, "&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;") && !strings.Contains(body, "&lt;script&gt;alert(&#34;xss&#34;)&lt;/script&gt;") {
 		t.Errorf("expected HTML-escaped script tag, got:\n%s", body)
+	}
+
+	// Verify escaping remains intact when source currencies enable the inline JS block.
+	ms.homeData.Settings.SourceCurrencies = "USD,EUR"
+	recFX := httptest.NewRecorder()
+	reqFX := httptest.NewRequest(http.MethodGet, "/", nil)
+	handler.ServeHTTP(recFX, reqFX)
+	if recFX.Code != http.StatusOK {
+		t.Fatalf("status with source currencies = %d, want 200", recFX.Code)
+	}
+	bodyFX := recFX.Body.String()
+	if strings.Contains(bodyFX, "<script>alert('xss')</script>") {
+		t.Fatal("HTML with source currencies contains unescaped script tag")
+	}
+	if !strings.Contains(bodyFX, "balance_currency_1") {
+		t.Error("HTML with source currencies missing currency selector")
 	}
 }
 
@@ -663,7 +686,7 @@ func TestAdminGetAndStatusBanner(t *testing.T) {
 	}
 	body := rec.Body.String()
 	if !strings.Contains(body, "The server saved the settings.") {
-		t.Error("body does not contain whitelisted status message")
+		t.Error("body does not contain allowed status message")
 	}
 	if !strings.Contains(body, "Admin Test Bank") {
 		t.Error("body does not contain page title")
@@ -693,7 +716,7 @@ func TestAdminGetAndStatusBanner(t *testing.T) {
 	req.Header.Set("X-Webauth-User", "admin")
 	handler.ServeHTTP(rec, req)
 	if strings.Contains(rec.Body.String(), "arbitrary_text_injection") {
-		t.Error("body reflected unwhitelisted status parameter")
+		t.Error("body reflected disallowed status parameter")
 	}
 
 	// Test GET and HEAD requests on /admin/check.
@@ -951,10 +974,20 @@ func TestAdminUsersManagement(t *testing.T) {
 	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 	// Create a user with an invalid username.
-	form := url.Values{"csrf_token": {token}, "username": {" invalid "}}
+	form := url.Values{"csrf_token": {token}, "username": {"bad\x00user"}}
 	rec := postAdminForm(t, handler, "/admin/users/create", form, token)
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("create bad username status = %d, want 400", rec.Code)
+	}
+
+	// Trim leading and trailing spaces when creating a user.
+	form.Set("username", "  trimmeduser  ")
+	rec = postAdminForm(t, handler, "/admin/users/create", form, token)
+	if rec.Code != http.StatusSeeOther {
+		t.Errorf("create trimmed username status = %d, want 303", rec.Code)
+	}
+	if len(ms.users) < 2 || ms.users[len(ms.users)-1].Username != "trimmeduser" {
+		t.Errorf("expected trimmed username in store, got %+v", ms.users)
 	}
 
 	// Create a user with a duplicate username.
@@ -1093,7 +1126,7 @@ func TestAdminIntegrationRealStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	// Create the initial administrator.
 	adminUser, err := st.CreateUser(ctx, "admin", true)
@@ -1101,7 +1134,7 @@ func TestAdminIntegrationRealStore(t *testing.T) {
 		t.Fatalf("CreateUser admin failed: %v", err)
 	}
 
-	handler := newTestHandler(st, "X-Webauth-User", nil)
+	handler := newTestHandler(st, "X-Webauth-User", testTrustedProxies)
 
 	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -1213,7 +1246,7 @@ func TestRealSQLiteBirthdayAllowanceIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	if _, err := st.CreateUser(ctx, "admin", true); err != nil {
 		t.Fatalf("CreateUser admin failed: %v", err)
@@ -1227,7 +1260,7 @@ func TestRealSQLiteBirthdayAllowanceIntegration(t *testing.T) {
 		return simulatedTime
 	}
 
-	handler := NewHandler(st, "X-Webauth-User", nil, nowFunc, nil, nil)
+	handler := NewHandler(st, "X-Webauth-User", testTrustedProxies, nowFunc, nil, nil)
 	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 	// 1. Update settings with a birthday allowance increment.
@@ -1434,26 +1467,43 @@ func TestHomeAdminBanner(t *testing.T) {
 		trustedProxies  []netip.Prefix
 		remoteAddr      string
 		headerValues    []string
+		peerUser        string
 		wantAdminBanner bool
 		wantSetupBanner bool
 	}{
 		{
 			name:            "unauthenticated user",
+			trustedProxies:  testTrustedProxies,
 			wantAdminBanner: false,
 		},
 		{
 			name:            "authenticated standard user",
+			trustedProxies:  testTrustedProxies,
 			headerValues:    []string{"regular"},
 			wantAdminBanner: false,
 		},
 		{
 			name:            "authenticated unknown user",
+			trustedProxies:  testTrustedProxies,
 			headerValues:    []string{"ghost"},
 			wantAdminBanner: false,
 		},
 		{
 			name:            "authenticated administrator",
+			trustedProxies:  testTrustedProxies,
 			headerValues:    []string{"admin"},
+			wantAdminBanner: true,
+		},
+		{
+			name:            "empty trusted proxies rejects spoofed header",
+			trustedProxies:  nil,
+			headerValues:    []string{"admin"},
+			wantAdminBanner: false,
+		},
+		{
+			name:            "peer identity administrator without trusted proxies",
+			trustedProxies:  nil,
+			peerUser:        "admin",
 			wantAdminBanner: true,
 		},
 		{
@@ -1472,16 +1522,19 @@ func TestHomeAdminBanner(t *testing.T) {
 		},
 		{
 			name:            "duplicate auth headers rejected",
+			trustedProxies:  testTrustedProxies,
 			headerValues:    []string{"admin", "regular"},
 			wantAdminBanner: false,
 		},
 		{
 			name:            "invalid username rejected",
-			headerValues:    []string{"bad user!"},
+			trustedProxies:  testTrustedProxies,
+			headerValues:    []string{"bad\x00user"},
 			wantAdminBanner: false,
 		},
 		{
 			name:            "setup banner takes precedence when no admin exists",
+			trustedProxies:  testTrustedProxies,
 			needsAdminSetup: true,
 			headerValues:    []string{"admin"},
 			wantAdminBanner: false,
@@ -1513,6 +1566,9 @@ func TestHomeAdminBanner(t *testing.T) {
 			}
 			for _, v := range tc.headerValues {
 				req.Header.Add("X-Webauth-User", v)
+			}
+			if tc.peerUser != "" {
+				req = req.WithContext(auth.WithPeerIdentity(req.Context(), tc.peerUser))
 			}
 
 			rec := httptest.NewRecorder()
@@ -1644,7 +1700,7 @@ func TestHomeFlashStatusAndInlineHTMLValidation(t *testing.T) {
 		t.Error("home page did not clear flash status cookie")
 	}
 
-	// 3. Unknown flash cookie value is ignored.
+	// 3. The server ignores an unknown flash cookie value.
 	recBadCookie := httptest.NewRecorder()
 	reqBadCookie := httptest.NewRequest(http.MethodGet, "/", nil)
 	reqBadCookie.AddCookie(&http.Cookie{Name: homeStatusCookieName, Value: "<script>bad</script>"})
@@ -1729,9 +1785,9 @@ func TestInteractiveZeroAdminFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open store failed: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
-	handler := newTestHandler(st, "X-Webauth-User", nil)
+	handler := newTestHandler(st, "X-Webauth-User", testTrustedProxies)
 
 	// Step 1: GET /admin renders the setup form without exposing sensitive data.
 	req := httptest.NewRequest(http.MethodGet, "/admin", nil)
@@ -1762,16 +1818,13 @@ func TestInteractiveZeroAdminFlow(t *testing.T) {
 	}
 	csrfToken := csrfCookie.Value
 
-	// Step 2: GET /admin/check redirects 303 to /admin.
+	// Step 2: GET /admin/check returns 403 Forbidden during zero-admin state.
 	req = httptest.NewRequest(http.MethodGet, "/admin/check", nil)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("GET /admin/check status = %d, want 303", rec.Code)
-	}
-	if loc := rec.Header().Get("Location"); loc != "/admin" {
-		t.Errorf("GET /admin/check redirect location = %q, want /admin", loc)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /admin/check status = %d, want 403", rec.Code)
 	}
 
 	// Step 3: POST /admin/settings returns 403 Forbidden.
@@ -1817,7 +1870,7 @@ func TestInteractiveZeroAdminFlow(t *testing.T) {
 		t.Fatalf("POST /admin/setup invalid username status = %d, want 400", rec.Code)
 	}
 
-	// Step 6: A valid POST /admin/setup request returns HTTP 200 OK.
+	// Step 6: A valid POST /admin/setup without verified user redirects 303 to / with flash status cookie.
 	validForm := url.Values{
 		"username":   {"firstadmin"},
 		"csrf_token": {csrfToken},
@@ -1828,23 +1881,44 @@ func TestInteractiveZeroAdminFlow(t *testing.T) {
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /admin/setup valid status = %d, want 200", rec.Code)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /admin/setup valid status = %d, want 303", rec.Code)
 	}
-	body = rec.Body.String()
-	if !strings.Contains(body, "firstadmin") || !strings.Contains(body, `<a href="/admin">Continue to Administration</a>`) {
-		t.Errorf("unexpected confirmation body: %s", body)
+	if loc := rec.Header().Get("Location"); loc != "/" {
+		t.Fatalf("POST /admin/setup redirect Location = %q, want /", loc)
+	}
+	var statusCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == homeStatusCookieName {
+			statusCookie = c
+		}
+	}
+	if statusCookie == nil || statusCookie.Value != "admin_created" {
+		t.Fatalf("expected %s=admin_created cookie, got %+v", homeStatusCookieName, statusCookie)
 	}
 
-	// Step 7: A repeated POST /admin/setup request returns 403 Forbidden.
-	req = httptest.NewRequest(http.MethodPost, "/admin/setup", strings.NewReader(validForm.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(csrfCookie)
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	homeReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	homeReq.AddCookie(statusCookie)
+	homeRec := httptest.NewRecorder()
+	handler.ServeHTTP(homeRec, homeReq)
+	if !strings.Contains(homeRec.Body.String(), "The server created the first administrator account.") {
+		t.Errorf("home page missing first administrator confirmation banner")
+	}
 
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("repeated POST /admin/setup status = %d, want 403", rec.Code)
+	// Step 7: Both GET and POST /admin/setup return 403 Forbidden after initialization.
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		req = httptest.NewRequest(method, "/admin/setup", strings.NewReader(validForm.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(csrfCookie)
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("post-init %s /admin/setup status = %d, want 403", method, rec.Code)
+		}
+		if strings.TrimSpace(rec.Body.String()) != "The server already has an administrator account." {
+			t.Errorf("post-init %s /admin/setup body = %q", method, rec.Body.String())
+		}
 	}
 
 	// Step 8: GET /admin without a header returns 401 Unauthorized.
@@ -1884,7 +1958,7 @@ func TestInteractiveZeroAdminFlow(t *testing.T) {
 	}
 }
 
-func TestAutomaticProxyHeaderZeroAdminFlow(t *testing.T) {
+func TestVerifiedProxyZeroAdminSetupFlow(t *testing.T) {
 	tempDir := t.TempDir()
 	dbPath := filepath.Join(tempDir, "proxy_admin.db")
 	ctx := context.Background()
@@ -1903,7 +1977,7 @@ func TestAutomaticProxyHeaderZeroAdminFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open store failed: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	trustedPrefix, err := netip.ParsePrefix("10.0.0.0/8")
 	if err != nil {
@@ -1913,6 +1987,7 @@ func TestAutomaticProxyHeaderZeroAdminFlow(t *testing.T) {
 	var logBuf bytes.Buffer
 	handler := NewHandler(st, "X-Webauth-User", []netip.Prefix{trustedPrefix}, nil, log.New(&logBuf, "", 0), nil)
 
+	// GET /admin must never mutate the database. It renders setup with a locked username.
 	req := httptest.NewRequest(http.MethodGet, "/admin", nil)
 	req.Header.Set("X-Webauth-User", "proxyadmin")
 	req.RemoteAddr = "10.1.2.3:54321"
@@ -1923,15 +1998,54 @@ func TestAutomaticProxyHeaderZeroAdminFlow(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /admin with proxy header status = %d, want 200", rec.Code)
 	}
-	if !strings.Contains(logBuf.String(), "The server initialized the first administrator account.") {
-		t.Errorf("expected injected logger message, got %q", logBuf.String())
-	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "Proxy Bank") || !strings.Contains(body, "Administration") {
-		t.Errorf("expected dashboard body, got: %s", body)
+	if !strings.Contains(body, "Administrator Setup") || !strings.Contains(body, `value="proxyadmin"`) || !strings.Contains(body, "readonly") {
+		t.Errorf("expected locked setup page for proxyadmin, got: %s", body)
 	}
 
 	adminCount, err := st.CountAdmins(ctx)
+	if err != nil {
+		t.Fatalf("CountAdmins failed: %v", err)
+	}
+	if adminCount != 0 {
+		t.Fatalf("GET /admin mutated database: adminCount = %d, want 0", adminCount)
+	}
+
+	var csrfCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == auth.CSRFCookieName {
+			csrfCookie = c
+		}
+	}
+	if csrfCookie == nil {
+		t.Fatal("missing CSRF cookie on GET /admin setup")
+	}
+
+	// POST /admin/setup ignores form username tampering and uses the verified proxy username.
+	form := url.Values{
+		"csrf_token": {csrfCookie.Value},
+		"username":   {"tampered_attacker"},
+	}
+	postReq := httptest.NewRequest(http.MethodPost, "/admin/setup", strings.NewReader(form.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.Header.Set("X-Webauth-User", "proxyadmin")
+	postReq.RemoteAddr = "10.1.2.3:54321"
+	postReq.AddCookie(csrfCookie)
+
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, postReq)
+
+	if postRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /admin/setup with verified proxy status = %d, want 303", postRec.Code)
+	}
+	if loc := postRec.Header().Get("Location"); loc != "/admin" {
+		t.Fatalf("POST /admin/setup redirect Location = %q, want /admin", loc)
+	}
+	if !strings.Contains(logBuf.String(), `The server initialized the first administrator account "proxyadmin".`) {
+		t.Errorf("expected injected logger message, got %q", logBuf.String())
+	}
+
+	adminCount, err = st.CountAdmins(ctx)
 	if err != nil {
 		t.Fatalf("CountAdmins failed: %v", err)
 	}
@@ -1945,6 +2059,19 @@ func TestAutomaticProxyHeaderZeroAdminFlow(t *testing.T) {
 	}
 	if !user.IsAdmin {
 		t.Error("proxyadmin user IsAdmin = false, want true")
+	}
+
+	// Follow-up GET /admin renders the dashboard.
+	dashReq := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	dashReq.Header.Set("X-Webauth-User", "proxyadmin")
+	dashReq.RemoteAddr = "10.1.2.3:54321"
+	dashRec := httptest.NewRecorder()
+	handler.ServeHTTP(dashRec, dashReq)
+	if dashRec.Code != http.StatusOK {
+		t.Fatalf("GET /admin dashboard status = %d, want 200", dashRec.Code)
+	}
+	if !strings.Contains(dashRec.Body.String(), "Proxy Bank") || !strings.Contains(dashRec.Body.String(), "Administration") {
+		t.Errorf("expected dashboard body, got: %s", dashRec.Body.String())
 	}
 }
 
@@ -1967,7 +2094,7 @@ func TestUntrustedProxySpoofZeroAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open store failed: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	trustedPrefix, err := netip.ParsePrefix("10.0.0.0/8")
 	if err != nil {
@@ -1976,7 +2103,7 @@ func TestUntrustedProxySpoofZeroAdmin(t *testing.T) {
 
 	handler := newTestHandler(st, "X-Webauth-User", []netip.Prefix{trustedPrefix})
 
-	// The request comes from an untrusted remote address with a spoofed administrator header.
+	// Untrusted clients receive 401 on both GET /admin and POST /admin/setup when trusted proxies exist.
 	req := httptest.NewRequest(http.MethodGet, "/admin", nil)
 	req.Header.Set("X-Webauth-User", "spoofed_admin")
 	req.RemoteAddr = "192.168.1.100:54321"
@@ -1984,15 +2111,21 @@ func TestUntrustedProxySpoofZeroAdmin(t *testing.T) {
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /admin from untrusted IP status = %d, want 200", rec.Code)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /admin from untrusted IP status = %d, want 401", rec.Code)
 	}
-	body := rec.Body.String()
-	if !strings.Contains(body, "Administrator Setup") || !strings.Contains(body, `<form action="/admin/setup"`) {
-		t.Errorf("expected setup form from untrusted IP, got: %s", body)
-	}
-	if strings.Contains(body, "Secure Bank") {
-		t.Error("setup form must not expose system settings to untrusted clients")
+
+	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	postForm := url.Values{"csrf_token": {token}, "username": {"spoofed_admin"}}
+	postReq := httptest.NewRequest(http.MethodPost, "/admin/setup", strings.NewReader(postForm.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.RemoteAddr = "192.168.1.100:54321"
+	postReq.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: token})
+
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /admin/setup from untrusted IP status = %d, want 401", postRec.Code)
 	}
 
 	adminCount, err := st.CountAdmins(ctx)
@@ -2006,6 +2139,145 @@ func TestUntrustedProxySpoofZeroAdmin(t *testing.T) {
 	_, err = st.GetUserByUsername(ctx, "spoofed_admin")
 	if !errors.Is(err, store.ErrUserNotFound) {
 		t.Errorf("expected spoofed_admin not found, got err = %v", err)
+	}
+}
+
+func TestPeerAuthRequiredZeroAdmin(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "peer_auth_zero_admin.db")
+	ctx := context.Background()
+
+	defSettings := model.Settings{
+		PageTitle:                  "Tailscale Bank",
+		Currency:                   "CHF",
+		Timezone:                   "Europe/Zurich",
+		DefaultNoteCount:           20,
+		MaxNoteCount:               500,
+		AllowanceAuthor:            "system",
+		BirthdayAllowanceIncrement: 0,
+	}
+
+	st, err := store.Open(ctx, dbPath, defSettings)
+	if err != nil {
+		t.Fatalf("Open store failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	handler := newTestHandler(st, "X-Webauth-User", nil)
+	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	// Requests without a verified peer identity receive 401 on all zero-admin routes.
+	unauthCases := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{name: "GET /admin", method: http.MethodGet, path: "/admin"},
+		{name: "GET /admin/setup", method: http.MethodGet, path: "/admin/setup"},
+		{
+			name:   "POST /admin/setup",
+			method: http.MethodPost,
+			path:   "/admin/setup",
+			body:   url.Values{"csrf_token": {token}, "username": {"attacker"}}.Encode(),
+		},
+		{name: "HEAD /admin/check", method: http.MethodHead, path: "/admin/check"},
+	}
+
+	for _, tc := range unauthCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader *strings.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			}
+			var req *http.Request
+			if bodyReader != nil {
+				req = httptest.NewRequest(tc.method, tc.path, bodyReader)
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: token})
+			} else {
+				req = httptest.NewRequest(tc.method, tc.path, nil)
+			}
+			req.Header.Set("X-Webauth-User", "attacker")
+			req = req.WithContext(auth.WithPeerAuthRequired(req.Context()))
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s without verified peer status = %d, want 401", tc.name, rec.Code)
+			}
+		})
+	}
+
+	// Whitespace-only peer identity also fails closed with 401.
+	badPeerReq := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	badPeerCtx := auth.WithPeerIdentity(auth.WithPeerAuthRequired(badPeerReq.Context()), "   ")
+	badPeerReq = badPeerReq.WithContext(badPeerCtx)
+	badPeerRec := httptest.NewRecorder()
+	handler.ServeHTTP(badPeerRec, badPeerReq)
+	if badPeerRec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /admin with blank peer identity status = %d, want 401", badPeerRec.Code)
+	}
+
+	adminCount, err := st.CountAdmins(ctx)
+	if err != nil {
+		t.Fatalf("CountAdmins failed: %v", err)
+	}
+	if adminCount != 0 {
+		t.Fatalf("adminCount = %d, want 0", adminCount)
+	}
+
+	// A verified peer identity gets 200 OK on GET /admin locked to alice@example.com.
+	getReq := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	getCtx := auth.WithPeerIdentity(auth.WithPeerAuthRequired(getReq.Context()), "alice@example.com")
+	getReq = getReq.WithContext(getCtx)
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /admin with verified peer status = %d, want 200", getRec.Code)
+	}
+	body := getRec.Body.String()
+	if !strings.Contains(body, "Administrator Setup") || !strings.Contains(body, `value="alice@example.com"`) || !strings.Contains(body, "readonly") {
+		t.Errorf("expected locked setup page for alice@example.com, got: %s", body)
+	}
+
+	var csrfCookie *http.Cookie
+	for _, c := range getRec.Result().Cookies() {
+		if c.Name == auth.CSRFCookieName {
+			csrfCookie = c
+			break
+		}
+	}
+	if csrfCookie == nil {
+		t.Fatal("missing CSRF cookie on GET /admin setup")
+	}
+
+	// POST /admin/setup completes bootstrap for alice@example.com and ignores form tampering.
+	form := url.Values{
+		"csrf_token": {csrfCookie.Value},
+		"username":   {"attacker"},
+	}
+	postReq := httptest.NewRequest(http.MethodPost, "/admin/setup", strings.NewReader(form.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.AddCookie(csrfCookie)
+	postCtx := auth.WithPeerIdentity(auth.WithPeerAuthRequired(postReq.Context()), "alice@example.com")
+	postReq = postReq.WithContext(postCtx)
+
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /admin/setup with verified peer status = %d, want 303", postRec.Code)
+	}
+	if loc := postRec.Header().Get("Location"); loc != "/admin" {
+		t.Fatalf("POST /admin/setup Location = %q, want /admin", loc)
+	}
+
+	user, err := st.GetUserByUsername(ctx, "alice@example.com")
+	if err != nil {
+		t.Fatalf("GetUserByUsername(alice@example.com) failed: %v", err)
+	}
+	if !user.IsAdmin {
+		t.Error("alice@example.com IsAdmin = false, want true")
 	}
 }
 
@@ -2028,7 +2300,7 @@ func TestConcurrentFirstRunZeroAdminRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open store failed: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	trustedPrefix, err := netip.ParsePrefix("127.0.0.1/32")
 	if err != nil {
@@ -2037,7 +2309,7 @@ func TestConcurrentFirstRunZeroAdminRace(t *testing.T) {
 
 	handler := newTestHandler(st, "X-Webauth-User", []netip.Prefix{trustedPrefix})
 
-	// Create token and cookie values for interactive setup forms.
+	// Create token and cookie values for concurrent setup submissions.
 	token := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 	csrfCookie := &http.Cookie{
 		Name:  auth.CSRFCookieName,
@@ -2054,28 +2326,20 @@ func TestConcurrentFirstRunZeroAdminRace(t *testing.T) {
 			defer wg.Done()
 			<-startSignal
 
-			if idx%2 == 0 {
-				// Dispatch a proxy auto-bootstrap request.
-				username := fmt.Sprintf("proxy_user_%d", idx)
-				req := httptest.NewRequest(http.MethodGet, "/admin", nil)
-				req.Header.Set("X-Webauth-User", username)
-				req.RemoteAddr = "127.0.0.1:40000"
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, req)
-			} else {
-				// Dispatch an interactive setup request.
-				username := fmt.Sprintf("setup_user_%d", idx)
-				form := url.Values{
-					"username":   {username},
-					"csrf_token": {token},
-				}
-				req := httptest.NewRequest(http.MethodPost, "/admin/setup", strings.NewReader(form.Encode()))
-				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-				req.RemoteAddr = "127.0.0.1:40000"
-				req.AddCookie(csrfCookie)
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, req)
+			username := fmt.Sprintf("setup_user_%d", idx)
+			form := url.Values{
+				"username":   {username},
+				"csrf_token": {token},
 			}
+			req := httptest.NewRequest(http.MethodPost, "/admin/setup", strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.RemoteAddr = "127.0.0.1:40000"
+			req.AddCookie(csrfCookie)
+			if idx%2 == 0 {
+				req.Header.Set("X-Webauth-User", fmt.Sprintf("proxy_user_%d", idx))
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
 		}(i)
 	}
 
@@ -2092,30 +2356,61 @@ func TestConcurrentFirstRunZeroAdminRace(t *testing.T) {
 }
 
 func TestAdminMethodNotAllowed(t *testing.T) {
-	// Zero-administrator state: non-GET/HEAD/POST returns 405 on /admin/setup and /admin/*.
+	// Zero-administrator state: disallowed methods return 405 with matching Allow headers.
 	zeroAdminStore := &mockStore{}
 	handler := newTestWeb(zeroAdminStore)
 
 	disallowedMethods := []string{http.MethodPut, http.MethodDelete, http.MethodPatch}
-	paths := []string{"/admin/setup", "/admin/setup/", "/admin", "/admin/", "/admin/settings"}
+	setupPathTests := []struct {
+		path      string
+		wantAllow string
+	}{
+		{path: "/admin/setup", wantAllow: "GET, HEAD, POST"},
+		{path: "/admin/setup/", wantAllow: "GET, HEAD, POST"},
+		{path: "/admin", wantAllow: "GET, HEAD"},
+		{path: "/admin/", wantAllow: "GET, HEAD"},
+	}
 
-	for _, path := range paths {
+	for _, tc := range setupPathTests {
 		for _, method := range disallowedMethods {
 			rec := httptest.NewRecorder()
-			req := httptest.NewRequest(method, path, nil)
+			req := httptest.NewRequest(method, tc.path, nil)
 			handler.ServeHTTP(rec, req)
 			if rec.Code != http.StatusMethodNotAllowed {
-				t.Errorf("zero-admin %s %s status = %d, want 405", method, path, rec.Code)
+				t.Errorf("zero-admin %s %s status = %d, want 405", method, tc.path, rec.Code)
+			}
+			if allow := rec.Header().Get("Allow"); allow != tc.wantAllow {
+				t.Errorf("zero-admin %s %s Allow = %q, want %q", method, tc.path, allow, tc.wantAllow)
 			}
 		}
 	}
 
-	// Configured-administrator state: disallowed methods return 405 on /admin/setup and /admin/* routes.
+	// Zero-administrator state: other /admin/* paths return 403.
+	for _, method := range disallowedMethods {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/admin/settings", nil)
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("zero-admin %s /admin/settings status = %d, want 403", method, rec.Code)
+		}
+	}
+
+	// Configured-administrator state: /admin/setup returns 403 for all methods. Other /admin/* routes return 405.
 	adminStore := &mockStore{
 		user: model.User{ID: 1, Username: "admin", IsAdmin: true},
 	}
 	adminHandler := newTestWeb(adminStore)
-	adminPaths := []string{"/admin/setup", "/admin", "/admin/check", "/admin/settings"}
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/admin/setup", nil)
+		req.Header.Set("X-Webauth-User", "admin")
+		adminHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("admin-exists %s /admin/setup status = %d, want 403", method, rec.Code)
+		}
+	}
+
+	adminPaths := []string{"/admin", "/admin/check", "/admin/settings"}
 	for _, path := range adminPaths {
 		for _, method := range disallowedMethods {
 			rec := httptest.NewRecorder()
@@ -2155,7 +2450,7 @@ func TestHomeNoteCountBoundaries(t *testing.T) {
 		{query: "?note_count=-5", wantStoreArg: 0, wantInputAttr: `value="3"`},
 		{query: "?note_count=abc", wantStoreArg: 0, wantInputAttr: `value="3"`},
 		{query: "?note_count=5", wantStoreArg: 5, wantInputAttr: `value="5"`},
-		{query: "?note_count=99", wantStoreArg: 99, wantInputAttr: `value="99"`},
+		{query: "?note_count=99", wantStoreArg: 99, wantInputAttr: `value="3"`},
 	}
 	for _, tc := range cases {
 		rec := httptest.NewRecorder()
@@ -2187,7 +2482,7 @@ func TestHomeNoteCountBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	baseTime := time.Date(2026, time.March, 1, 10, 0, 0, 0, time.UTC)
 	for i := 1; i <= 12; i++ {
@@ -2227,7 +2522,7 @@ func TestHomeNoteCountBoundaries(t *testing.T) {
 
 func TestUpdatePostOverflowReturnsBadRequest(t *testing.T) {
 	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	wantMsg := "The balance adjustment overflows integer limits."
+	wantMsg := "The balance adjustment exceeds integer limits."
 
 	t.Run("mock store overflow", func(t *testing.T) {
 		// The mock store returns a wrapped ErrAmountOverflow.
@@ -2258,7 +2553,7 @@ func TestUpdatePostOverflowReturnsBadRequest(t *testing.T) {
 	})
 
 	t.Run("real SQLite store overflow", func(t *testing.T) {
-		// The real SQLite store rejects a balance adjustment that overflows int64.
+		// The real SQLite store rejects a balance adjustment that exceeds int64 limits.
 		tempDir := t.TempDir()
 		dbPath := filepath.Join(tempDir, "overflow.db")
 		ctx := context.Background()
@@ -2274,7 +2569,7 @@ func TestUpdatePostOverflowReturnsBadRequest(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open failed: %v", err)
 		}
-		defer st.Close()
+		defer func() { _ = st.Close() }()
 
 		if _, err := st.CreateUser(ctx, "alice", true); err != nil {
 			t.Fatalf("CreateUser failed: %v", err)
@@ -2285,7 +2580,7 @@ func TestUpdatePostOverflowReturnsBadRequest(t *testing.T) {
 			t.Fatalf("CreateKid failed: %v", err)
 		}
 
-		handler := newTestHandler(st, "X-Webauth-User", nil)
+		handler := newTestHandler(st, "X-Webauth-User", testTrustedProxies)
 		field := fmt.Sprintf("balance_adjust_%d", kid.ID)
 		form := url.Values{
 			"csrf_token": {token},
@@ -2370,14 +2665,14 @@ func TestAdminKidsDSTSpringForward(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open failed: %v", err)
 			}
-			defer st.Close()
+			defer func() { _ = st.Close() }()
 
 			if _, err := st.CreateUser(ctx, "admin", true); err != nil {
 				t.Fatalf("CreateUser failed: %v", err)
 			}
 
 			currentNow := tc.checkNow
-			handler := NewHandler(st, "X-Webauth-User", nil, func() time.Time {
+			handler := NewHandler(st, "X-Webauth-User", testTrustedProxies, func() time.Time {
 				return currentNow
 			}, log.New(&bytes.Buffer{}, "", 0), nil)
 
@@ -2447,7 +2742,7 @@ func TestAdminKidsDSTSpringForward(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open failed: %v", err)
 		}
-		defer st.Close()
+		defer func() { _ = st.Close() }()
 
 		if _, err := st.CreateUser(ctx, "admin", true); err != nil {
 			t.Fatalf("CreateUser failed: %v", err)
@@ -2459,7 +2754,7 @@ func TestAdminKidsDSTSpringForward(t *testing.T) {
 			t.Fatalf("CreateKid failed: %v", err)
 		}
 
-		handler := NewHandler(st, "X-Webauth-User", nil, func() time.Time { return now }, log.New(&bytes.Buffer{}, "", 0), nil)
+		handler := NewHandler(st, "X-Webauth-User", testTrustedProxies, func() time.Time { return now }, log.New(&bytes.Buffer{}, "", 0), nil)
 		token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 		form := url.Values{
 			"csrf_token":     {token},
@@ -2484,11 +2779,13 @@ func TestAdminKidsDSTSpringForward(t *testing.T) {
 }
 
 type mockRateProvider struct {
-	rates map[string]fx.Rate
-	errs  map[string]error
+	rates     map[string]fx.Rate
+	errs      map[string]error
+	rateCalls int
 }
 
 func (m *mockRateProvider) Rate(ctx context.Context, from, to string) (fx.Rate, error) {
+	m.rateCalls++
 	key := strings.ToUpper(from) + "->" + strings.ToUpper(to)
 	if err, ok := m.errs[key]; ok {
 		return fx.Rate{}, err
@@ -2650,7 +2947,7 @@ func TestUpdatePostCurrencyConversionAndAuditNote(t *testing.T) {
 		},
 	}
 
-	handler := NewHandler(ms, "X-Webauth-User", nil, func() time.Time {
+	handler := NewHandler(ms, "X-Webauth-User", testTrustedProxies, func() time.Time {
 		return time.Date(2026, time.November, 26, 12, 0, 0, 0, time.UTC)
 	}, log.New(&bytes.Buffer{}, "", 0), provider)
 
@@ -2744,7 +3041,7 @@ func TestUpdatePostCurrencyConversionAndAuditNote(t *testing.T) {
 	if recBad.Code != http.StatusBadRequest {
 		t.Fatalf("POST /update unconfigured currency status = %d, want 400", recBad.Code)
 	}
-	if !strings.Contains(recBad.Body.String(), "The currency GBP is not configured for conversion.") {
+	if !strings.Contains(recBad.Body.String(), "System settings do not include currency GBP for conversion.") {
 		t.Errorf("error body missing unconfigured currency message")
 	}
 	if !strings.Contains(recBad.Body.String(), `<option value="USD" selected>USD</option>`) {
@@ -2791,5 +3088,731 @@ func TestAdminSettingsSourceCurrencies(t *testing.T) {
 	recNonISO := postAdminForm(t, handler, "/admin/settings", form, token)
 	if recNonISO.Code != http.StatusBadRequest {
 		t.Fatalf("POST /admin/settings non-ISO target status = %d, want 400", recNonISO.Code)
+	}
+}
+
+func TestRealServerHeadRequests(t *testing.T) {
+	ms := &mockStore{
+		user: model.User{ID: 1, Username: "admin", IsAdmin: true},
+		homeData: store.HomeData{
+			Settings: model.Settings{
+				PageTitle:        "Head Bank",
+				Currency:         "CHF",
+				Timezone:         "UTC",
+				DefaultNoteCount: 20,
+				MaxNoteCount:     500,
+				AllowanceAuthor:  "system",
+			},
+			EffectiveNoteCount: 20,
+		},
+	}
+
+	var serverLogBuf bytes.Buffer
+	handler := NewHandler(ms, "X-Webauth-User", testTrustedProxies, nil, log.New(&serverLogBuf, "", 0), nil)
+	srv := httptest.NewUnstartedServer(handler)
+	srv.Config.ErrorLog = log.New(&serverLogBuf, "", 0)
+	srv.Start()
+	defer srv.Close()
+
+	client := srv.Client()
+
+	// HEAD /update?check and HEAD /admin/check return 200 without body or WriteHeader warnings.
+	for _, path := range []string{"/update?check", "/admin/check"} {
+		req, err := http.NewRequest(http.MethodHead, srv.URL+path, nil)
+		if err != nil {
+			t.Fatalf("NewRequest HEAD %s failed: %v", path, err)
+		}
+		req.Header.Set("X-Webauth-User", "admin")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("HEAD %s failed: %v", path, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("read HEAD %s body failed: %v", path, readErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("HEAD %s status = %d, want 200", path, resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+			t.Errorf("HEAD %s Content-Type = %q, want text/html", path, ct)
+		}
+		if len(body) != 0 {
+			t.Errorf("HEAD %s body length = %d, want 0", path, len(body))
+		}
+	}
+
+	// HEAD / must not consume or clear the flash status cookie.
+	headReq, err := http.NewRequest(http.MethodHead, srv.URL+"/", nil)
+	if err != nil {
+		t.Fatalf("NewRequest HEAD / failed: %v", err)
+	}
+	headReq.AddCookie(&http.Cookie{Name: homeStatusCookieName, Value: "updated"})
+	headResp, err := client.Do(headReq)
+	if err != nil {
+		t.Fatalf("HEAD / failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, headResp.Body)
+	_ = headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD / status = %d, want 200", headResp.StatusCode)
+	}
+	for _, c := range headResp.Cookies() {
+		if c.Name == homeStatusCookieName {
+			t.Fatalf("HEAD / unexpectedly modified status cookie: %+v", c)
+		}
+	}
+
+	// Follow-up GET / consumes the preserved flash status cookie.
+	getReq, err := http.NewRequest(http.MethodGet, srv.URL+"/", nil)
+	if err != nil {
+		t.Fatalf("NewRequest GET / failed: %v", err)
+	}
+	getReq.AddCookie(&http.Cookie{Name: homeStatusCookieName, Value: "updated"})
+	getResp, err := client.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	getBody, err := io.ReadAll(getResp.Body)
+	_ = getResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read GET / body failed: %v", err)
+	}
+	if !strings.Contains(string(getBody), "The server saved the balance adjustment.") {
+		t.Error("GET / did not display flash status banner after HEAD /")
+	}
+	if strings.Contains(serverLogBuf.String(), "superfluous") || strings.Contains(serverLogBuf.String(), "does not allow body") {
+		t.Errorf("server logged unexpected HTTP warnings: %s", serverLogBuf.String())
+	}
+}
+
+func TestAdminRoutingAndUnauthenticatedEnumeration(t *testing.T) {
+	ms := &mockStore{
+		user: model.User{ID: 1, Username: "admin", IsAdmin: true},
+	}
+	handler := newTestWeb(ms)
+
+	// GET /update without ?check returns 405 with Allow: POST.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/update", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /update status = %d, want 405", rec.Code)
+	}
+	if allow := rec.Header().Get("Allow"); allow != "POST" {
+		t.Errorf("GET /update Allow = %q, want POST", allow)
+	}
+
+	// Authenticated admin receives 405 with Allow: POST on GET /admin/settings.
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/admin/settings", nil)
+	req.Header.Set("X-Webauth-User", "admin")
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /admin/settings status = %d, want 405", rec.Code)
+	}
+	if allow := rec.Header().Get("Allow"); allow != "POST" {
+		t.Errorf("GET /admin/settings Allow = %q, want POST", allow)
+	}
+
+	// Authenticated admin receives 404 on POST /admin/unknown.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/admin/unknown", nil)
+	req.Header.Set("X-Webauth-User", "admin")
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST /admin/unknown authenticated status = %d, want 404", rec.Code)
+	}
+
+	// Unauthenticated requests receive 401 before route or method enumeration.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/admin/settings"},
+		{http.MethodPost, "/admin/unknown"},
+		{http.MethodGet, "/admin/unknown"},
+	} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("unauthenticated %s %s status = %d, want 401", tc.method, tc.path, rec.Code)
+		}
+	}
+}
+
+func TestSecurityHeadersCacheControlVaryAndCSPNonce(t *testing.T) {
+	ms := &mockStore{
+		user: model.User{ID: 1, Username: "admin", IsAdmin: true},
+		homeData: store.HomeData{
+			Settings: model.Settings{
+				PageTitle:        "CSP Bank",
+				Currency:         "CHF",
+				Timezone:         "UTC",
+				DefaultNoteCount: 20,
+				MaxNoteCount:     500,
+				AllowanceAuthor:  "system",
+			},
+			Kids: []model.Kid{{ID: 1, Name: "Alice", Balance: 100}},
+		},
+		kids: []model.Kid{{ID: 1, Name: "Alice", Balance: 100, LastAllowance: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}},
+		users: []model.User{
+			{ID: 1, Username: "admin", IsAdmin: true},
+		},
+	}
+	handler := newTestWeb(ms)
+	nonceRe := regexp.MustCompile(`script-src 'nonce-([0-9a-f]{32})'; style-src 'nonce-([0-9a-f]{32})'`)
+
+	paths := []struct {
+		path      string
+		authUser  string
+		wantStyle bool
+		wantJS    bool
+	}{
+		{path: "/", wantStyle: true, wantJS: true},
+		{path: "/admin", authUser: "admin", wantStyle: true, wantJS: true},
+		{path: "/rates", wantStyle: false, wantJS: false},
+		{path: "/update?check", authUser: "admin", wantStyle: false, wantJS: true},
+	}
+
+	seenNonces := make(map[string]struct{})
+	for _, tc := range paths {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		if tc.authUser != "" {
+			req.Header.Set("X-Webauth-User", tc.authUser)
+		}
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", tc.path, rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("GET %s Cache-Control = %q, want no-store", tc.path, cc)
+		}
+		vary := rec.Header().Get("Vary")
+		if !strings.Contains(vary, "Cookie") || !strings.Contains(vary, "X-Webauth-User") {
+			t.Errorf("GET %s Vary = %q, want Cookie and X-Webauth-User", tc.path, vary)
+		}
+		csp := rec.Header().Get("Content-Security-Policy")
+		matches := nonceRe.FindStringSubmatch(csp)
+		if len(matches) != 3 || matches[1] != matches[2] {
+			t.Fatalf("GET %s CSP missing matching nonces: %q", tc.path, csp)
+		}
+		nonce := matches[1]
+		if _, dup := seenNonces[nonce]; dup {
+			t.Errorf("GET %s reused CSP nonce %q", tc.path, nonce)
+		}
+		seenNonces[nonce] = struct{}{}
+
+		body := rec.Body.String()
+		if tc.wantStyle && !strings.Contains(body, `<style nonce="`+nonce+`">`) {
+			t.Errorf("GET %s missing nonced style tag", tc.path)
+		}
+		if tc.wantJS && !strings.Contains(body, `<script nonce="`+nonce+`">`) {
+			t.Errorf("GET %s missing nonced script tag", tc.path)
+		}
+		if tc.path == "/admin" && strings.Contains(body, "onsubmit=") {
+			t.Error("GET /admin contains inline onsubmit event handler")
+		}
+	}
+}
+
+func TestUpdatePostRoundingZeroZeroAmountAndValidation(t *testing.T) {
+	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	newEnv := func() (*mockStore, *mockRateProvider, http.Handler) {
+		ms := &mockStore{
+			user: model.User{ID: 1, Username: "parent", IsAdmin: false},
+			homeData: store.HomeData{
+				Settings: model.Settings{
+					PageTitle:        "Money Tracker",
+					Currency:         "CHF",
+					SourceCurrencies: "USD,JPY",
+					Timezone:         "UTC",
+					DefaultNoteCount: 20,
+					MaxNoteCount:     50,
+					AllowanceAuthor:  "system",
+				},
+			},
+			kids: []model.Kid{
+				{ID: 1, Name: "Alice", Balance: 1000},
+			},
+		}
+		provider := &mockRateProvider{
+			rates: map[string]fx.Rate{
+				"JPY->CHF": {From: "JPY", To: "CHF", Value: "0.006", Date: "2026-11-26"},
+				"USD->CHF": {From: "USD", To: "CHF", Value: "0.90", Date: "2026-11-26"},
+			},
+		}
+		h := NewHandler(ms, "X-Webauth-User", testTrustedProxies, func() time.Time {
+			return time.Date(2026, time.November, 26, 12, 0, 0, 0, time.UTC)
+		}, log.New(&bytes.Buffer{}, "", 0), provider)
+		return ms, provider, h
+	}
+
+	postForm := func(h http.Handler, form url.Values) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/update", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Webauth-User", "parent")
+		req.Host = "localhost:8080"
+		req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: token})
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Non-zero foreign-currency adjustment rounding to zero minor units returns 400.
+	_, _, h := newEnv()
+	rec := postForm(h, url.Values{
+		"csrf_token":         {token},
+		"balance_adjust_1":   {"0.01"},
+		"balance_currency_1": {"JPY"},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("rounding-to-zero status = %d, want 400", rec.Code)
+	}
+	if strings.TrimSpace(rec.Body.String()) != "The converted amount rounds to zero." {
+		t.Errorf("rounding-to-zero body = %q", rec.Body.String())
+	}
+
+	// Target-currency 0.00 alone returns 400 ErrNoChanges.
+	rec = postForm(h, url.Values{
+		"csrf_token":       {token},
+		"balance_adjust_1": {"0.00"},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("zero adjustment status = %d, want 400", rec.Code)
+	}
+	if strings.TrimSpace(rec.Body.String()) != store.ErrNoChanges.Error() {
+		t.Errorf("zero adjustment body = %q, want %q", rec.Body.String(), store.ErrNoChanges.Error())
+	}
+
+	// Target-currency 0.00 with a note skips writing a +0.00 ledger entry.
+	ms, _, h := newEnv()
+	rec = postForm(h, url.Values{
+		"csrf_token":       {token},
+		"balance_adjust_1": {"0.00"},
+		"note":             {"Line 1\nLine 2\tOK"},
+		"note_count":       {"999"},
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("zero adjustment + note status = %d, want 303", rec.Code)
+	}
+	if len(ms.recordedAdjust) != 0 {
+		t.Errorf("expected empty recordedAdjust for 0.00, got %+v", ms.recordedAdjust)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/" {
+		t.Errorf("exceeding max note_count Location = %q, want /", loc)
+	}
+
+	// Unknown kid ID with foreign currency returns 400 before fetching FX rates.
+	_, provider, h := newEnv()
+	rec = postForm(h, url.Values{
+		"csrf_token":          {token},
+		"balance_adjust_99":   {"10.00"},
+		"balance_currency_99": {"USD"},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown kid FX status = %d, want 400", rec.Code)
+	}
+	if provider.rateCalls != 0 {
+		t.Errorf("FX rate provider called %d times for unknown kid, want 0", provider.rateCalls)
+	}
+
+	// Invalid balance_currency_* and non-positive balance_adjust_* identifiers return 400.
+	invalidIDForms := []url.Values{
+		{"csrf_token": {token}, "balance_currency_abc": {"USD"}, "note": {"ok"}},
+		{"csrf_token": {token}, "balance_currency_0": {"USD"}, "note": {"ok"}},
+		{"csrf_token": {token}, "balance_adjust_0": {"5.00"}},
+		{"csrf_token": {token}, "balance_adjust_-2": {"5.00"}},
+	}
+	for i, f := range invalidIDForms {
+		rec = postForm(h, f)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("invalid ID case %d status = %d, want 400", i, rec.Code)
+		}
+	}
+
+	// Duplicate form keys return 400.
+	rec = postForm(h, url.Values{
+		"csrf_token":       {token},
+		"balance_adjust_1": {"5.00", "10.00"},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate form key status = %d, want 400", rec.Code)
+	}
+
+	// Oversized note and control characters return 400.
+	rec = postForm(h, url.Values{
+		"csrf_token": {token},
+		"note":       {strings.Repeat("a", 4097)},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized note status = %d, want 400", rec.Code)
+	}
+
+	rec = postForm(h, url.Values{
+		"csrf_token": {token},
+		"note":       {"bad\x00note"},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("control-char note status = %d, want 400", rec.Code)
+	}
+}
+
+func TestParseCSRFFormMaxBytesReturns413(t *testing.T) {
+	ms := &mockStore{
+		user: model.User{ID: 1, Username: "alice", IsAdmin: true},
+	}
+	handler := newTestWeb(ms)
+	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	oversized := "csrf_token=" + token + "&note=" + strings.Repeat("a", 70*1024)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/update", strings.NewReader(oversized))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Webauth-User", "alice")
+	req.Host = "localhost:8080"
+	req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: token})
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body status = %d, want 413", rec.Code)
+	}
+}
+
+func TestAdminPreservesFormValuesAndValidatesLastAllowance(t *testing.T) {
+	ms := &mockStore{
+		user: model.User{ID: 1, Username: "admin", IsAdmin: true},
+		homeData: store.HomeData{
+			Settings: model.Settings{
+				PageTitle:        "Original Bank",
+				Currency:         "CHF",
+				Timezone:         "UTC",
+				DefaultNoteCount: 20,
+				MaxNoteCount:     500,
+				AllowanceAuthor:  "system",
+			},
+		},
+		kids: []model.Kid{
+			{ID: 1, Name: "Alice", Balance: 1000, Allowance: 100, LastAllowance: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+		},
+		users: []model.User{
+			{ID: 1, Username: "admin", IsAdmin: true},
+		},
+	}
+	handler := newTestWeb(ms)
+	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	postHTML := func(endpoint string, form url.Values) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "text/html")
+		req.Header.Set("X-Webauth-User", "admin")
+		req.Host = "localhost:8080"
+		req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: token})
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Settings error preserves submitted values.
+	rec := postHTML("/admin/settings", url.Values{
+		"csrf_token":                   {token},
+		"page_title":                   {"Typed Title"},
+		"currency":                     {"CHF"},
+		"timezone":                     {"Invalid/Zone"},
+		"default_note_count":           {"15"},
+		"max_note_count":               {"200"},
+		"allowance_author":             {"system"},
+		"birthday_allowance_increment": {"1.50"},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("settings error status = %d, want 400", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `value="Typed Title"`) || !strings.Contains(body, `value="Invalid/Zone"`) {
+		t.Error("settings error did not preserve submitted values")
+	}
+
+	// Add Child error (invalid historical last_allowance 0001-01-01) keeps disclosure open and preserves input.
+	rec = postHTML("/admin/kids/create", url.Values{
+		"csrf_token":      {token},
+		"name":            {"NewKid"},
+		"initial_balance": {"12.34"},
+		"allowance":       {"5.00"},
+		"last_allowance":  {"0001-01-01"},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("create kid historical date status = %d, want 400", rec.Code)
+	}
+	body = rec.Body.String()
+	if !strings.Contains(body, `<details class="disclosure" open>`) {
+		t.Error("create kid error did not keep Add Child disclosure open")
+	}
+	if !strings.Contains(body, `value="NewKid"`) || !strings.Contains(body, `value="0001-01-01"`) {
+		t.Error("create kid error did not preserve submitted values")
+	}
+
+	// Edit Child error (invalid historical last_allowance 0001-01-01) preserves inline row values.
+	rec = postHTML("/admin/kids/update", url.Values{
+		"csrf_token":     {token},
+		"id":             {"1"},
+		"name":           {"AliceEdited"},
+		"allowance":      {"9.99"},
+		"last_allowance": {"0001-01-01"},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("update kid historical date status = %d, want 400", rec.Code)
+	}
+	body = rec.Body.String()
+	if !strings.Contains(body, `value="AliceEdited"`) || !strings.Contains(body, `value="9.99"`) {
+		t.Error("update kid error did not preserve submitted inline values")
+	}
+
+	// Add User error keeps disclosure open and preserves username and checkbox.
+	ms.createUserErr = model.ErrDuplicateUsername
+	rec = postHTML("/admin/users/create", url.Values{
+		"csrf_token": {token},
+		"username":   {"admin"},
+		"is_admin":   {"1"},
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("create duplicate user status = %d, want 409", rec.Code)
+	}
+	body = rec.Body.String()
+	if !strings.Contains(body, `value="admin"`) || !strings.Contains(body, `checked`) {
+		t.Error("create user error did not preserve username and admin checkbox")
+	}
+}
+
+func TestHomeAllowanceWarningBanner(t *testing.T) {
+	t.Run("mock store allowance warning", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		ms := &mockStore{
+			homeData: store.HomeData{
+				Settings: model.Settings{
+					PageTitle:        "Warning Bank",
+					Currency:         "CHF",
+					Timezone:         "UTC",
+					DefaultNoteCount: 20,
+					MaxNoteCount:     500,
+					AllowanceAuthor:  "system",
+				},
+				EffectiveNoteCount: 20,
+				AllowanceError:     errors.New("kid overflow"),
+			},
+		}
+		handler := NewHandler(ms, "X-Webauth-User", testTrustedProxies, nil, log.New(&logBuf, "", 0), nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET / status = %d, want 200", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "The server could not apply some scheduled allowances. Check the server logs.") {
+			t.Error("GET / missing allowance warning banner")
+		}
+		if !strings.Contains(logBuf.String(), "kid overflow") {
+			t.Errorf("expected allowance error in logs, got %q", logBuf.String())
+		}
+	})
+
+	t.Run("real sqlite single kid allowance overflow does not brick home", func(t *testing.T) {
+		tempDir := t.TempDir()
+		dbPath := filepath.Join(tempDir, "allowance_warn.db")
+		ctx := context.Background()
+
+		st, err := store.Open(ctx, dbPath, model.Settings{
+			PageTitle:        "Resilient Bank",
+			Currency:         "CHF",
+			Timezone:         "UTC",
+			DefaultNoteCount: 20,
+			MaxNoteCount:     500,
+			AllowanceAuthor:  "system",
+		})
+		if err != nil {
+			t.Fatalf("Open failed: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		jan1 := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+		if _, err := st.CreateKid(ctx, "OverflowKid", math.MaxInt64-10, 500, jan1, "system", 0, 0, jan1); err != nil {
+			t.Fatalf("CreateKid overflow kid failed: %v", err)
+		}
+		if _, err := st.CreateKid(ctx, "NormalKid", 1000, 500, jan1, "system", 0, 0, jan1); err != nil {
+			t.Fatalf("CreateKid normal kid failed: %v", err)
+		}
+
+		var logBuf bytes.Buffer
+		feb1 := time.Date(2026, time.February, 1, 12, 0, 0, 0, time.UTC)
+		handler := NewHandler(st, "X-Webauth-User", testTrustedProxies, func() time.Time { return feb1 }, log.New(&logBuf, "", 0), nil)
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET / status = %d, want 200", rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "The server could not apply some scheduled allowances. Check the server logs.") {
+			t.Error("GET / missing allowance warning banner on single-kid overflow")
+		}
+		if !strings.Contains(body, "NormalKid") || !strings.Contains(body, "15.00") {
+			t.Error("GET / did not apply allowance for unaffected kid")
+		}
+	})
+}
+
+func TestTrustedProxyContextWithPeerAuthRequired(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "trusted_proxy_ctx.db")
+	ctx := context.Background()
+
+	defSettings := model.Settings{
+		PageTitle:                  "Tagged Proxy Bank",
+		Currency:                   "CHF",
+		Timezone:                   "Europe/Zurich",
+		DefaultNoteCount:           20,
+		MaxNoteCount:               500,
+		AllowanceAuthor:            "system",
+		BirthdayAllowanceIncrement: 0,
+	}
+
+	st, err := store.Open(ctx, dbPath, defSettings)
+	if err != nil {
+		t.Fatalf("Open store failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Use empty trustedProxies so proxy trust comes only from auth.WithTrustedProxy.
+	handler := newTestHandler(st, "X-Webauth-User", nil)
+
+	withTaggedProxyCtx := func(r *http.Request) *http.Request {
+		reqCtx := auth.WithTrustedProxy(auth.WithPeerAuthRequired(r.Context()))
+		return r.WithContext(reqCtx)
+	}
+
+	// 1. Zero-admin GET /admin locks the setup username to X-Webauth-User and sets a Secure CSRF cookie.
+	getReq := httptest.NewRequest(http.MethodGet, "http://money.example.com/admin", nil)
+	getReq.Header.Set("X-Webauth-User", "parent")
+	getReq.Header.Set("X-Forwarded-Proto", "https")
+	getReq = withTaggedProxyCtx(getReq)
+
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("zero-admin GET /admin status = %d, want 200", getRec.Code)
+	}
+	body := getRec.Body.String()
+	if !strings.Contains(body, "Administrator Setup") || !strings.Contains(body, `value="parent"`) || !strings.Contains(body, "readonly") {
+		t.Errorf("expected setup page locked to parent, got: %s", body)
+	}
+
+	var csrfCookie *http.Cookie
+	for _, c := range getRec.Result().Cookies() {
+		if c.Name == auth.CSRFCookieName {
+			csrfCookie = c
+			break
+		}
+	}
+	if csrfCookie == nil {
+		t.Fatal("GET /admin missing CSRF cookie")
+	}
+	if !csrfCookie.Secure {
+		t.Error("CSRF cookie Secure = false, want true over forwarded HTTPS")
+	}
+
+	// 2. Zero-admin POST /admin/setup succeeds with X-Forwarded-Proto: https and matching HTTPS Origin.
+	setupForm := url.Values{
+		"csrf_token": {csrfCookie.Value},
+		"username":   {"attacker"},
+	}
+	setupReq := httptest.NewRequest(http.MethodPost, "http://money.example.com/admin/setup", strings.NewReader(setupForm.Encode()))
+	setupReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	setupReq.Header.Set("X-Webauth-User", "parent")
+	setupReq.Header.Set("X-Forwarded-Proto", "https")
+	setupReq.Header.Set("Origin", "https://money.example.com")
+	setupReq.AddCookie(csrfCookie)
+	setupReq = withTaggedProxyCtx(setupReq)
+
+	setupRec := httptest.NewRecorder()
+	handler.ServeHTTP(setupRec, setupReq)
+	if setupRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /admin/setup status = %d, want 303 (body=%s)", setupRec.Code, setupRec.Body.String())
+	}
+	if loc := setupRec.Header().Get("Location"); loc != "/admin" {
+		t.Fatalf("POST /admin/setup Location = %q, want /admin", loc)
+	}
+
+	adminUser, err := st.GetUserByUsername(ctx, "parent")
+	if err != nil {
+		t.Fatalf("GetUserByUsername(parent) failed: %v", err)
+	}
+	if !adminUser.IsAdmin {
+		t.Fatal("parent IsAdmin = false, want true")
+	}
+
+	// 3. Post-init request omitting X-Webauth-User receives 401.
+	unauthReq := httptest.NewRequest(http.MethodGet, "http://money.example.com/admin", nil)
+	unauthReq.Header.Set("X-Forwarded-Proto", "https")
+	unauthReq = withTaggedProxyCtx(unauthReq)
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("post-init GET /admin without header status = %d, want 401", unauthRec.Code)
+	}
+
+	// 4. Post-init POST /update succeeds over forwarded HTTPS and rejects plain HTTP Origin.
+	now := time.Date(2026, time.January, 15, 12, 0, 0, 0, time.UTC)
+	kid, err := st.CreateKid(ctx, "Alice", 1000, 0, now, "parent", 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateKid failed: %v", err)
+	}
+
+	updateForm := url.Values{
+		"csrf_token":                             {csrfCookie.Value},
+		"note":                                   {"Allowance bonus"},
+		fmt.Sprintf("balance_adjust_%d", kid.ID): {"+2.50"},
+	}
+
+	badOriginReq := httptest.NewRequest(http.MethodPost, "http://money.example.com/update", strings.NewReader(updateForm.Encode()))
+	badOriginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badOriginReq.Header.Set("X-Webauth-User", "parent")
+	badOriginReq.Header.Set("X-Forwarded-Proto", "https")
+	badOriginReq.Header.Set("Origin", "http://money.example.com")
+	badOriginReq.AddCookie(csrfCookie)
+	badOriginReq = withTaggedProxyCtx(badOriginReq)
+
+	badOriginRec := httptest.NewRecorder()
+	handler.ServeHTTP(badOriginRec, badOriginReq)
+	if badOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("POST /update with mismatched http Origin status = %d, want 403", badOriginRec.Code)
+	}
+
+	updateReq := httptest.NewRequest(http.MethodPost, "http://money.example.com/update", strings.NewReader(updateForm.Encode()))
+	updateReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	updateReq.Header.Set("X-Webauth-User", "parent")
+	updateReq.Header.Set("X-Forwarded-Proto", "https")
+	updateReq.Header.Set("Origin", "https://money.example.com")
+	updateReq.AddCookie(csrfCookie)
+	updateReq = withTaggedProxyCtx(updateReq)
+
+	updateRec := httptest.NewRecorder()
+	handler.ServeHTTP(updateRec, updateReq)
+	if updateRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /update status = %d, want 303 (body=%s)", updateRec.Code, updateRec.Body.String())
+	}
+	if loc := updateRec.Header().Get("Location"); loc != "/" {
+		t.Fatalf("POST /update Location = %q, want /", loc)
+	}
+
+	kids, err := st.ListKids(ctx, time.UTC)
+	if err != nil {
+		t.Fatalf("ListKids failed: %v", err)
+	}
+	if len(kids) != 1 || kids[0].Balance != 1250 {
+		t.Fatalf("kids after POST /update = %+v, want Alice with balance 1250", kids)
 	}
 }

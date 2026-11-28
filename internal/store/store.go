@@ -38,18 +38,53 @@ type Store struct {
 	db *sql.DB
 }
 
+type dbQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func rollbackTx(tx *sql.Tx) {
+	_ = tx.Rollback()
+}
+
+func closeRows(rows *sql.Rows) {
+	_ = rows.Close()
+}
+
 // HomeData bundles all information that the home view requires.
 type HomeData struct {
-	Settings        model.Settings
-	Kids            []model.Kid
-	Notes           []model.Note
-	NeedsAdminSetup bool
+	Settings           model.Settings
+	Kids               []model.Kid
+	Notes              []model.Note
+	EffectiveNoteCount int
+	NeedsAdminSetup    bool
+	AllowanceError     error
+}
+
+func rejectSymlinkPath(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspect the database path: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("the database path cannot use a symlink")
+	}
+	return nil
 }
 
 // Open initializes the database connection and schema.
 func Open(ctx context.Context, dbPath string, defaults model.Settings) (*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, errors.New("the store rejects an empty database path")
+	}
+	if err := model.ValidateSettings(defaults); err != nil {
+		return nil, fmt.Errorf("check default settings: %w", err)
 	}
 
 	isURI := strings.HasPrefix(dbPath, "file:")
@@ -61,12 +96,10 @@ func Open(ctx context.Context, dbPath string, defaults model.Settings) (*Store, 
 		if err := os.MkdirAll(filepath.Dir(cleanPath), 0750); err != nil {
 			return nil, fmt.Errorf("create the database directory: %w", err)
 		}
-		if info, err := os.Lstat(cleanPath); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return nil, errors.New("the database path cannot use a symlink")
+		for _, p := range []string{cleanPath, cleanPath + "-wal", cleanPath + "-shm"} {
+			if err := rejectSymlinkPath(p); err != nil {
+				return nil, err
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("inspect the database path: %w", err)
 		}
 
 		f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
@@ -83,14 +116,26 @@ func Open(ctx context.Context, dbPath string, defaults model.Settings) (*Store, 
 			}
 		} else if !errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("create the database file: %w", err)
-		} else if info, lerr := os.Lstat(cleanPath); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return nil, errors.New("the database path cannot use a symlink")
+		} else {
+			if err := rejectSymlinkPath(cleanPath); err != nil {
+				return nil, err
+			}
+		}
+		for _, p := range []string{cleanPath + "-wal", cleanPath + "-shm"} {
+			if err := rejectSymlinkPath(p); err != nil {
+				if createdNewFile {
+					_ = os.Remove(cleanPath)
+				}
+				return nil, err
+			}
 		}
 	}
 
 	cleanupNewFile := func() {
 		if createdNewFile {
 			_ = os.Remove(cleanPath)
+			_ = os.Remove(cleanPath + "-wal")
+			_ = os.Remove(cleanPath + "-shm")
 		}
 	}
 
@@ -115,19 +160,30 @@ func Open(ctx context.Context, dbPath string, defaults model.Settings) (*Store, 
 	db.SetMaxIdleConns(1)
 
 	if err := db.PingContext(ctx); err != nil {
-		db.Close()
+		_ = db.Close()
 		cleanupNewFile()
 		return nil, fmt.Errorf("ping the database: %w", err)
 	}
 
+	var journalMode string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode = WAL;").Scan(&journalMode); err != nil {
+		_ = db.Close()
+		cleanupNewFile()
+		return nil, fmt.Errorf("set journal mode: %w", err)
+	}
+	if isRegularFile && !strings.EqualFold(journalMode, "wal") {
+		_ = db.Close()
+		cleanupNewFile()
+		return nil, fmt.Errorf("the store requires WAL journal mode, got %q", journalMode)
+	}
+
 	pragmas := []string{
-		"PRAGMA journal_mode = WAL;",
 		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA foreign_keys = ON;",
 	}
 	for _, pragma := range pragmas {
 		if _, err := db.ExecContext(ctx, pragma); err != nil {
-			db.Close()
+			_ = db.Close()
 			cleanupNewFile()
 			return nil, fmt.Errorf("execute pragma: %w", err)
 		}
@@ -135,7 +191,7 @@ func Open(ctx context.Context, dbPath string, defaults model.Settings) (*Store, 
 
 	s := &Store{db: db}
 	if err := s.initSchema(ctx, defaults); err != nil {
-		db.Close()
+		_ = db.Close()
 		cleanupNewFile()
 		return nil, fmt.Errorf("initialize the schema: %w", err)
 	}
@@ -153,7 +209,7 @@ func (s *Store) initSchema(ctx context.Context, def model.Settings) error {
 	if err != nil {
 		return fmt.Errorf("start the schema transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	schema := `
 	CREATE TABLE IF NOT EXISTS users (
@@ -168,6 +224,7 @@ func (s *Store) initSchema(ctx context.Context, def model.Settings) error {
 		balance INTEGER NOT NULL,
 		allowance INTEGER NOT NULL,
 		lastAllowance DATETIME NOT NULL,
+		allowance_day INTEGER NOT NULL DEFAULT 0,
 		birthday_month INTEGER NOT NULL DEFAULT 0,
 		birthday_day INTEGER NOT NULL DEFAULT 0,
 		last_birthday_year INTEGER NOT NULL DEFAULT 0
@@ -200,14 +257,14 @@ func (s *Store) initSchema(ctx context.Context, def model.Settings) error {
 		var notNull, pk int
 		var dfltVal sql.NullString
 		if err := userRows.Scan(&cid, &name, &colType, &notNull, &dfltVal, &pk); err != nil {
-			userRows.Close()
+			closeRows(userRows)
 			return fmt.Errorf("scan table info for users: %w", err)
 		}
 		if name == "is_admin" {
 			hasIsAdmin = true
 		}
 	}
-	userRows.Close()
+	closeRows(userRows)
 	if err := userRows.Err(); err != nil {
 		return fmt.Errorf("read table info rows for users: %w", err)
 	}
@@ -218,22 +275,24 @@ func (s *Store) initSchema(ctx context.Context, def model.Settings) error {
 		}
 	}
 
-	// Check columns of the child accounts table. Add the birthday columns when they do not exist.
+	// Check columns of the child accounts table. Add missing scheduling columns.
 	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(kids);`)
 	if err != nil {
 		return fmt.Errorf("check table info for child accounts: %w", err)
 	}
-	var hasMonth, hasDay, hasYear bool
+	var hasAllowanceDay, hasMonth, hasDay, hasYear bool
 	for rows.Next() {
 		var cid int
 		var name, colType string
 		var notNull, pk int
 		var dfltVal sql.NullString
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltVal, &pk); err != nil {
-			rows.Close()
+			closeRows(rows)
 			return fmt.Errorf("scan table info for child accounts: %w", err)
 		}
 		switch name {
+		case "allowance_day":
+			hasAllowanceDay = true
 		case "birthday_month":
 			hasMonth = true
 		case "birthday_day":
@@ -242,11 +301,16 @@ func (s *Store) initSchema(ctx context.Context, def model.Settings) error {
 			hasYear = true
 		}
 	}
-	rows.Close()
+	closeRows(rows)
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("read table info rows for child accounts: %w", err)
 	}
 
+	if !hasAllowanceDay {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE kids ADD COLUMN allowance_day INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("add allowance_day column: %w", err)
+		}
+	}
 	if !hasMonth {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE kids ADD COLUMN birthday_month INTEGER NOT NULL DEFAULT 0;`); err != nil {
 			return fmt.Errorf("add birthday_month column: %w", err)
@@ -281,41 +345,64 @@ func (s *Store) initSchema(ctx context.Context, def model.Settings) error {
 		return fmt.Errorf("check duplicate child account names: %w", err)
 	}
 
-	// Ensure unique indexes exist.
+	// Ensure required indexes exist.
 	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username);`); err != nil {
 		return fmt.Errorf("create unique index for users: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_kids_name ON kids(name);`); err != nil {
 		return fmt.Errorf("create unique index for child accounts: %w", err)
 	}
-
-	defaultSettings := map[string]string{
-		"page_title":                   def.PageTitle,
-		"currency":                     def.Currency,
-		"source_currencies":            def.SourceCurrencies,
-		"timezone":                     def.Timezone,
-		"default_note_count":           strconv.Itoa(def.DefaultNoteCount),
-		"max_note_count":               strconv.Itoa(def.MaxNoteCount),
-		"allowance_author":             def.AllowanceAuthor,
-		"birthday_allowance_increment": strconv.FormatInt(def.BirthdayAllowanceIncrement, 10),
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_notes_created_id ON notes(julianday(created) DESC, id DESC);`); err != nil {
+		return fmt.Errorf("create index for notes: %w", err)
 	}
 
-	for k, v := range defaultSettings {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?);`, k, v); err != nil {
-			return fmt.Errorf("seed setting %s: %w", k, err)
+	// Disable source currency seeding when an existing database stores a non-ISO currency symbol.
+	sourceCurrenciesSeed := def.SourceCurrencies
+	var storedCurrency string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'currency';`).Scan(&storedCurrency)
+	if err == nil {
+		if model.ValidateCurrencyCode(storedCurrency) != nil {
+			sourceCurrenciesSeed = ""
 		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("query stored currency: %w", err)
+	}
+
+	defaultSettings := [][2]string{
+		{"page_title", def.PageTitle},
+		{"currency", def.Currency},
+		{"source_currencies", sourceCurrenciesSeed},
+		{"timezone", def.Timezone},
+		{"default_note_count", strconv.Itoa(def.DefaultNoteCount)},
+		{"max_note_count", strconv.Itoa(def.MaxNoteCount)},
+		{"allowance_author", def.AllowanceAuthor},
+		{"birthday_allowance_increment", strconv.FormatInt(def.BirthdayAllowanceIncrement, 10)},
+	}
+
+	for _, kv := range defaultSettings {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?);`, kv[0], kv[1]); err != nil {
+			return fmt.Errorf("seed setting %s: %w", kv[0], err)
+		}
+	}
+
+	if _, err := loadSettings(ctx, tx); err != nil {
+		return err
 	}
 
 	return tx.Commit()
 }
 
-// Settings loads system configuration from the database.
+// Settings loads system settings from the database.
 func (s *Store) Settings(ctx context.Context) (model.Settings, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM settings;`)
+	return loadSettings(ctx, s.db)
+}
+
+func loadSettings(ctx context.Context, q dbQuerier) (model.Settings, error) {
+	rows, err := q.QueryContext(ctx, `SELECT key, value FROM settings;`)
 	if err != nil {
 		return model.Settings{}, fmt.Errorf("query settings: %w", err)
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 
 	vals := make(map[string]string)
 	for rows.Next() {
@@ -374,7 +461,7 @@ func parseSettingValue[T ~int | ~int64](vals map[string]string, key, label strin
 	return v, nil
 }
 
-// UpdateSettings writes updated configuration values to the database.
+// UpdateSettings writes updated settings to the database.
 func (s *Store) UpdateSettings(ctx context.Context, set model.Settings) error {
 	if err := model.ValidateSettings(set); err != nil {
 		return err
@@ -384,7 +471,7 @@ func (s *Store) UpdateSettings(ctx context.Context, set model.Settings) error {
 	if err != nil {
 		return fmt.Errorf("start the settings update transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	kvs := [][2]string{
 		{"page_title", set.PageTitle},
@@ -408,22 +495,30 @@ func (s *Store) UpdateSettings(ctx context.Context, set model.Settings) error {
 
 // ListKids loads child accounts ordered by name.
 func (s *Store) ListKids(ctx context.Context, loc *time.Location) ([]model.Kid, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, balance, allowance, lastAllowance, birthday_month, birthday_day, last_birthday_year FROM kids ORDER BY name ASC;`)
+	return listKids(ctx, s.db, loc)
+}
+
+func listKids(ctx context.Context, q dbQuerier, loc *time.Location) ([]model.Kid, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, name, balance, allowance, lastAllowance, allowance_day, birthday_month, birthday_day, last_birthday_year FROM kids ORDER BY name ASC;`)
 	if err != nil {
 		return nil, fmt.Errorf("query child accounts: %w", err)
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 
 	return scanKids(rows, loc)
 }
 
 // listNotes gets recent audit notes.
 func (s *Store) listNotes(ctx context.Context, count int, loc *time.Location) ([]model.Note, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, IFNULL(value, ''), ledger, created, author FROM notes ORDER BY julianday(created) DESC, id DESC LIMIT ?;`, count)
+	return listNotesQuery(ctx, s.db, count, loc)
+}
+
+func listNotesQuery(ctx context.Context, q dbQuerier, count int, loc *time.Location) ([]model.Note, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, IFNULL(value, ''), ledger, created, author FROM notes ORDER BY julianday(created) DESC, id DESC LIMIT ?;`, count)
 	if err != nil {
 		return nil, fmt.Errorf("query notes: %w", err)
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 
 	return scanNotes(rows, loc)
 }
@@ -438,20 +533,27 @@ func (s *Store) CreateKid(ctx context.Context, name string, initialBalance int64
 	if err != nil {
 		return model.Kid{}, fmt.Errorf("start the transaction to create a child account: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	loc, err := loadLocationTx(ctx, tx)
 	if err != nil {
 		return model.Kid{}, err
 	}
 
+	y, m, d := lastAllowance.In(loc).Date()
+	normalized := model.StartOfDay(y, m, d, loc)
+	if err := model.ValidateLastAllowance(normalized); err != nil {
+		return model.Kid{}, err
+	}
+	allowanceDay := normalized.Day()
+
 	var lastBirthdayYear int
 	if birthdayMonth > 0 && birthdayDay > 0 {
 		lastBirthdayYear = allowance.InitialLastBirthdayYear(now, birthdayMonth, birthdayDay, loc)
 	}
 
-	formattedDate := lastAllowance.Format(time.RFC3339)
-	res, err := tx.ExecContext(ctx, `INSERT INTO kids (name, balance, allowance, lastAllowance, birthday_month, birthday_day, last_birthday_year) VALUES (?, ?, ?, ?, ?, ?, ?);`, name, initialBalance, allowanceAmount, formattedDate, birthdayMonth, birthdayDay, lastBirthdayYear)
+	formattedDate := normalized.Format(time.RFC3339)
+	res, err := tx.ExecContext(ctx, `INSERT INTO kids (name, balance, allowance, lastAllowance, allowance_day, birthday_month, birthday_day, last_birthday_year) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`, name, initialBalance, allowanceAmount, formattedDate, allowanceDay, birthdayMonth, birthdayDay, lastBirthdayYear)
 	if err != nil {
 		if isUniqueConstraint(err) {
 			return model.Kid{}, model.ErrDuplicateKidName
@@ -493,7 +595,8 @@ func (s *Store) CreateKid(ctx context.Context, name string, initialBalance int64
 		Name:             name,
 		Balance:          initialBalance,
 		Allowance:        allowanceAmount,
-		LastAllowance:    lastAllowance,
+		LastAllowance:    normalized,
+		AllowanceDay:     allowanceDay,
 		BirthdayMonth:    birthdayMonth,
 		BirthdayDay:      birthdayDay,
 		LastBirthdayYear: lastBirthdayYear,
@@ -513,11 +616,13 @@ func (s *Store) UpdateKid(ctx context.Context, id int64, name string, allowanceA
 	if err != nil {
 		return fmt.Errorf("start the transaction to update a child account: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	var existingID int64
+	var existingDateStr string
+	var existingAllowanceDay int
 	var existingMonth, existingDay, existingLastYear int
-	err = tx.QueryRowContext(ctx, `SELECT id, birthday_month, birthday_day, last_birthday_year FROM kids WHERE id = ?;`, id).Scan(&existingID, &existingMonth, &existingDay, &existingLastYear)
+	err = tx.QueryRowContext(ctx, `SELECT id, lastAllowance, allowance_day, birthday_month, birthday_day, last_birthday_year FROM kids WHERE id = ?;`, id).Scan(&existingID, &existingDateStr, &existingAllowanceDay, &existingMonth, &existingDay, &existingLastYear)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrChildNotFound
@@ -525,21 +630,46 @@ func (s *Store) UpdateKid(ctx context.Context, id int64, name string, allowanceA
 		return fmt.Errorf("query child account: %w", err)
 	}
 
+	loc, err := loadLocationTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	existingTime, err := parseSQLiteTime(existingDateStr, time.UTC)
+	if err != nil {
+		return fmt.Errorf("parse lastAllowance %q: %w", existingDateStr, err)
+	}
+	ey, em, ed := existingTime.Date()
+
+	y, m, d := lastAllowance.In(loc).Date()
+	normalized := model.StartOfDay(y, m, d, loc)
+	if err := model.ValidateLastAllowance(normalized); err != nil {
+		return err
+	}
+	allowanceDay := normalized.Day()
+	if existingAllowanceDay > 0 && ey == y && em == m && ed == d {
+		allowanceDay = existingAllowanceDay
+	}
+
 	var targetLastYear int
 	if birthdayMonth == 0 && birthdayDay == 0 {
 		targetLastYear = 0
-	} else if birthdayMonth == existingMonth && birthdayDay == existingDay {
-		targetLastYear = existingLastYear
 	} else {
-		loc, err := loadLocationTx(ctx, tx)
-		if err != nil {
-			return err
+		initYear := allowance.InitialLastBirthdayYear(now, birthdayMonth, birthdayDay, loc)
+		if existingLastYear <= 0 {
+			targetLastYear = initYear
+		} else if birthdayMonth == existingMonth && birthdayDay == existingDay {
+			targetLastYear = existingLastYear
+		} else if existingLastYear >= now.In(loc).Year() {
+			// Preserve the current year when an increment already ran this year to prevent duplicate increments.
+			targetLastYear = max(existingLastYear, initYear)
+		} else {
+			targetLastYear = initYear
 		}
-		targetLastYear = allowance.InitialLastBirthdayYear(now, birthdayMonth, birthdayDay, loc)
 	}
 
-	formattedDate := lastAllowance.Format(time.RFC3339)
-	_, err = tx.ExecContext(ctx, `UPDATE kids SET name = ?, allowance = ?, lastAllowance = ?, birthday_month = ?, birthday_day = ?, last_birthday_year = ? WHERE id = ?;`, name, allowanceAmount, formattedDate, birthdayMonth, birthdayDay, targetLastYear, id)
+	formattedDate := normalized.Format(time.RFC3339)
+	_, err = tx.ExecContext(ctx, `UPDATE kids SET name = ?, allowance = ?, lastAllowance = ?, allowance_day = ?, birthday_month = ?, birthday_day = ?, last_birthday_year = ? WHERE id = ?;`, name, allowanceAmount, formattedDate, allowanceDay, birthdayMonth, birthdayDay, targetLastYear, id)
 	if err != nil {
 		if isUniqueConstraint(err) {
 			return model.ErrDuplicateKidName
@@ -560,10 +690,7 @@ func validateKidInput(name string, allowanceAmount int64, lastAllowance time.Tim
 	}); err != nil {
 		return err
 	}
-	if lastAllowance.IsZero() {
-		return fmt.Errorf("%w: the child account requires a last allowance date", model.ErrInvalidKid)
-	}
-	return nil
+	return model.ValidateLastAllowance(lastAllowance)
 }
 
 // loadLocationTx loads the configured timezone location inside a database transaction.
@@ -574,7 +701,7 @@ func loadLocationTx(ctx context.Context, tx *sql.Tx) (*time.Location, error) {
 	}
 	loc, err := time.LoadLocation(timezone)
 	if err != nil {
-		loc = time.UTC
+		return nil, fmt.Errorf("load timezone %q: %w", timezone, err)
 	}
 	return loc, nil
 }
@@ -589,7 +716,7 @@ func (s *Store) DeleteKid(ctx context.Context, id int64) error {
 	if err != nil {
 		return fmt.Errorf("start the transaction to delete a child account: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	res, err := tx.ExecContext(ctx, `DELETE FROM kids WHERE id = ?;`, id)
 	if err != nil {
@@ -612,7 +739,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]model.User, error) {
 	if err != nil {
 		return nil, fmt.Errorf("query users: %w", err)
 	}
-	defer rows.Close()
+	defer closeRows(rows)
 
 	var users []model.User
 	for rows.Next() {
@@ -640,7 +767,7 @@ func (s *Store) CreateUser(ctx context.Context, username string, isAdmin bool) (
 	if err != nil {
 		return model.User{}, fmt.Errorf("start the create user transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	adminInt := 0
 	if isAdmin {
@@ -681,11 +808,11 @@ func (s *Store) PromoteOrEnsureAdmin(ctx context.Context, username string) error
 	if err != nil {
 		return fmt.Errorf("start the ensure administrator transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	_, err = tx.ExecContext(ctx, `INSERT INTO users (username, pass, is_admin) VALUES (?, X'', 1) ON CONFLICT(username) DO UPDATE SET is_admin = 1;`, username)
 	if err != nil {
-		return fmt.Errorf("upsert administrator account: %w", err)
+		return fmt.Errorf("insert or update administrator account: %w", err)
 	}
 
 	return tx.Commit()
@@ -693,8 +820,12 @@ func (s *Store) PromoteOrEnsureAdmin(ctx context.Context, username string) error
 
 // CountAdmins returns the number of administrator accounts.
 func (s *Store) CountAdmins(ctx context.Context) (int, error) {
+	return countAdmins(ctx, s.db)
+}
+
+func countAdmins(ctx context.Context, q dbQuerier) (int, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE is_admin = 1;`).Scan(&count); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE is_admin = 1;`).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count administrators: %w", err)
 	}
 	return count, nil
@@ -711,7 +842,7 @@ func (s *Store) BootstrapFirstAdmin(ctx context.Context, username string) (bool,
 	if err != nil {
 		return false, fmt.Errorf("start the bootstrap administrator transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	var adminCount int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE is_admin = 1;`).Scan(&adminCount); err != nil {
@@ -743,7 +874,7 @@ func (s *Store) SetUserAdmin(ctx context.Context, id int64, isAdmin bool) error 
 	if err != nil {
 		return fmt.Errorf("start the transaction to update user administrator state: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	if !isAdmin {
 		if err := ensureNotLastAdminTx(ctx, tx, id); err != nil {
@@ -783,7 +914,7 @@ func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 	if err != nil {
 		return fmt.Errorf("start the delete user transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	if err := ensureNotLastAdminTx(ctx, tx, id); err != nil {
 		return err
@@ -839,48 +970,94 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (model.U
 
 // ApplyAllowance checks and applies scheduled allowances in a single transaction.
 func (s *Store) ApplyAllowance(ctx context.Context, now time.Time) error {
-	settings, err := s.Settings(ctx)
-	if err != nil {
-		return err
-	}
-	loc, err := time.LoadLocation(settings.Timezone)
-	if err != nil {
-		return err
-	}
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("start the allowance transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
-	if err := s.processAllowanceTx(ctx, tx, loc, now, settings.AllowanceAuthor, settings.BirthdayAllowanceIncrement); err != nil {
+	_, _, allowanceErr, err := s.processAllowanceTx(ctx, tx, now)
+	if err != nil {
 		return err
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit the allowance transaction: %w", err)
+	}
+	return allowanceErr
 }
 
 // LoadHomeData loads settings, checks allowances, and returns child accounts and notes.
 func (s *Store) LoadHomeData(ctx context.Context, noteCount int, now time.Time) (HomeData, error) {
-	settings, err := s.Settings(ctx)
+	homeData, needsUpdate, err := s.loadHomeReadTx(ctx, noteCount, now)
+	if err != nil || !needsUpdate {
+		return homeData, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return HomeData{}, fmt.Errorf("start the home transaction: %w", err)
+	}
+	defer rollbackTx(tx)
+
+	settings, loc, allowanceErr, err := s.processAllowanceTx(ctx, tx, now)
 	if err != nil {
 		return HomeData{}, err
+	}
+
+	effectiveNoteCount := resolveNoteCount(noteCount, settings)
+
+	kids, err := listKids(ctx, tx, loc)
+	if err != nil {
+		return HomeData{}, err
+	}
+
+	notes, err := listNotesQuery(ctx, tx, effectiveNoteCount, loc)
+	if err != nil {
+		return HomeData{}, err
+	}
+	populateNoteKidNames(notes, kids)
+
+	adminCount, err := countAdmins(ctx, tx)
+	if err != nil {
+		return HomeData{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return HomeData{}, fmt.Errorf("commit the home allowance transaction: %w", err)
+	}
+
+	return HomeData{
+		Settings:           settings,
+		Kids:               kids,
+		Notes:              notes,
+		EffectiveNoteCount: effectiveNoteCount,
+		NeedsAdminSetup:    adminCount == 0,
+		AllowanceError:     allowanceErr,
+	}, nil
+}
+
+func (s *Store) loadHomeReadTx(ctx context.Context, noteCount int, now time.Time) (HomeData, bool, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return HomeData{}, false, fmt.Errorf("start the home read transaction: %w", err)
+	}
+	defer rollbackTx(tx)
+
+	settings, err := loadSettings(ctx, tx)
+	if err != nil {
+		return HomeData{}, false, err
 	}
 	loc, err := time.LoadLocation(settings.Timezone)
 	if err != nil {
-		return HomeData{}, err
+		return HomeData{}, false, err
 	}
 
-	noteCount, err = model.ValidateNoteCount(noteCount, settings.MaxNoteCount)
-	if err != nil {
-		noteCount = settings.DefaultNoteCount
-	}
+	effectiveNoteCount := resolveNoteCount(noteCount, settings)
 
-	// Check for due updates before starting a write transaction.
-	kids, err := s.ListKids(ctx, loc)
+	kids, err := listKids(ctx, tx, loc)
 	if err != nil {
-		return HomeData{}, err
+		return HomeData{}, false, err
 	}
 
 	kidPointers := make([]*model.Kid, len(kids))
@@ -889,36 +1066,42 @@ func (s *Store) LoadHomeData(ctx context.Context, noteCount int, now time.Time) 
 	}
 
 	if allowance.HasDueUpdates(kidPointers, now, loc) {
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return HomeData{}, fmt.Errorf("start the home transaction: %w", err)
-		}
-		defer tx.Rollback()
-
-		if err := s.processAllowanceTx(ctx, tx, loc, now, settings.AllowanceAuthor, settings.BirthdayAllowanceIncrement); err != nil {
-			return HomeData{}, err
-		}
-		if err := tx.Commit(); err != nil {
-			return HomeData{}, fmt.Errorf("commit the home allowance transaction: %w", err)
-		}
+		return HomeData{}, true, nil
 	}
 
-	// Reload child accounts and notes after allowance updates.
-	kids, err = s.ListKids(ctx, loc)
+	notes, err := listNotesQuery(ctx, tx, effectiveNoteCount, loc)
 	if err != nil {
-		return HomeData{}, err
+		return HomeData{}, false, err
+	}
+	populateNoteKidNames(notes, kids)
+
+	adminCount, err := countAdmins(ctx, tx)
+	if err != nil {
+		return HomeData{}, false, err
 	}
 
+	return HomeData{
+		Settings:           settings,
+		Kids:               kids,
+		Notes:              notes,
+		EffectiveNoteCount: effectiveNoteCount,
+		NeedsAdminSetup:    adminCount == 0,
+	}, false, nil
+}
+
+func resolveNoteCount(requested int, settings model.Settings) int {
+	effective, err := model.ValidateNoteCount(requested, settings.MaxNoteCount)
+	if err != nil {
+		return settings.DefaultNoteCount
+	}
+	return effective
+}
+
+func populateNoteKidNames(notes []model.Note, kids []model.Kid) {
 	kidMap := make(map[int64]string, len(kids))
 	for _, k := range kids {
 		kidMap[k.ID] = k.Name
 	}
-
-	notes, err := s.listNotes(ctx, noteCount, loc)
-	if err != nil {
-		return HomeData{}, err
-	}
-
 	for i := range notes {
 		for j := range notes[i].Ledger {
 			if name, ok := kidMap[notes[i].Ledger[j].KidID]; ok {
@@ -928,35 +1111,42 @@ func (s *Store) LoadHomeData(ctx context.Context, noteCount int, now time.Time) 
 			}
 		}
 	}
-
-	adminCount, err := s.CountAdmins(ctx)
-	if err != nil {
-		return HomeData{}, err
-	}
-
-	return HomeData{
-		Settings:        settings,
-		Kids:            kids,
-		Notes:           notes,
-		NeedsAdminSetup: adminCount == 0,
-	}, nil
 }
 
 // RecordAdjustment applies balance updates and records an audit note.
 func (s *Store) RecordAdjustment(ctx context.Context, author string, noteText string, adjustments map[int64]int64, now time.Time) error {
-	if len(adjustments) == 0 && noteText == "" {
+	if err := model.ValidateUsername(author); err != nil {
+		return fmt.Errorf("the adjustment author is invalid: %w", err)
+	}
+	if now.IsZero() {
+		return errors.New("the adjustment requires a timestamp")
+	}
+
+	noteText = strings.TrimSpace(noteText)
+	kidIDs := make([]int64, 0, len(adjustments))
+	for kidID, diff := range adjustments {
+		if diff == 0 {
+			continue
+		}
+		kidIDs = append(kidIDs, kidID)
+	}
+	if len(kidIDs) == 0 && noteText == "" {
 		return ErrNoChanges
 	}
+	sort.Slice(kidIDs, func(i, j int) bool {
+		return kidIDs[i] < kidIDs[j]
+	})
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("start the adjustment transaction: %w", err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	var ledger []model.LedgerEntry
 
-	for kidID, diff := range adjustments {
+	for _, kidID := range kidIDs {
+		diff := adjustments[kidID]
 		var start int64
 		var kidName string
 		err := tx.QueryRowContext(ctx, `SELECT balance, name FROM kids WHERE id = ?;`, kidID).Scan(&start, &kidName)
@@ -985,10 +1175,6 @@ func (s *Store) RecordAdjustment(ctx context.Context, author string, noteText st
 		})
 	}
 
-	sort.Slice(ledger, func(i, j int) bool {
-		return ledger[i].KidID < ledger[j].KidID
-	})
-
 	var ledgerJSON []byte
 	if len(ledger) > 0 {
 		var err error
@@ -1006,16 +1192,19 @@ func (s *Store) RecordAdjustment(ctx context.Context, author string, noteText st
 	return tx.Commit()
 }
 
-func (s *Store) processAllowanceTx(ctx context.Context, tx *sql.Tx, loc *time.Location, now time.Time, author string, birthdayIncrement int64) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id, name, balance, allowance, lastAllowance, birthday_month, birthday_day, last_birthday_year FROM kids ORDER BY name ASC;`)
+func (s *Store) processAllowanceTx(ctx context.Context, tx *sql.Tx, now time.Time) (model.Settings, *time.Location, error, error) {
+	settings, err := loadSettings(ctx, tx)
 	if err != nil {
-		return fmt.Errorf("query child accounts in transaction: %w", err)
+		return model.Settings{}, nil, nil, err
 	}
-	defer rows.Close()
-
-	kids, err := scanKids(rows, loc)
+	loc, err := time.LoadLocation(settings.Timezone)
 	if err != nil {
-		return err
+		return model.Settings{}, nil, nil, err
+	}
+
+	kids, err := listKids(ctx, tx, loc)
+	if err != nil {
+		return model.Settings{}, nil, nil, err
 	}
 
 	kidPointers := make([]*model.Kid, len(kids))
@@ -1024,18 +1213,15 @@ func (s *Store) processAllowanceTx(ctx context.Context, tx *sql.Tx, loc *time.Lo
 	}
 
 	if !allowance.HasDueUpdates(kidPointers, now, loc) {
-		return nil
+		return settings, loc, nil, nil
 	}
 
-	notes, err := allowance.ProcessScheduledUpdates(kidPointers, now, loc, birthdayIncrement, author)
-	if err != nil {
-		return err
-	}
+	notes, updated, allowanceErr := allowance.ProcessScheduledUpdates(kidPointers, now, loc, settings.BirthdayAllowanceIncrement, settings.AllowanceAuthor)
 
-	for _, k := range kidPointers {
+	for _, k := range updated {
 		formattedDate := k.LastAllowance.In(loc).Format(time.RFC3339)
-		if _, err := tx.ExecContext(ctx, `UPDATE kids SET balance = ?, allowance = ?, lastAllowance = ?, last_birthday_year = ? WHERE id = ?;`, k.Balance, k.Allowance, formattedDate, k.LastBirthdayYear, k.ID); err != nil {
-			return fmt.Errorf("update child account state: %w", err)
+		if _, err := tx.ExecContext(ctx, `UPDATE kids SET balance = ?, allowance = ?, lastAllowance = ?, allowance_day = ?, last_birthday_year = ? WHERE id = ?;`, k.Balance, k.Allowance, formattedDate, k.AllowanceDay, k.LastBirthdayYear, k.ID); err != nil {
+			return model.Settings{}, nil, nil, fmt.Errorf("update child account state: %w", err)
 		}
 	}
 
@@ -1045,16 +1231,16 @@ func (s *Store) processAllowanceTx(ctx context.Context, tx *sql.Tx, loc *time.Lo
 			var err error
 			ledgerJSON, err = json.Marshal(n.Ledger)
 			if err != nil {
-				return fmt.Errorf("marshal allowance ledger: %w", err)
+				return model.Settings{}, nil, nil, fmt.Errorf("marshal allowance ledger: %w", err)
 			}
 		}
 		formattedCreated := n.Created.UTC().Format(time.RFC3339)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO notes (value, ledger, created, author) VALUES (?, ?, ?, ?);`, n.Value, ledgerJSON, formattedCreated, n.Author); err != nil {
-			return fmt.Errorf("insert allowance note: %w", err)
+			return model.Settings{}, nil, nil, fmt.Errorf("insert allowance note: %w", err)
 		}
 	}
 
-	return nil
+	return settings, loc, allowanceErr, nil
 }
 
 func scanKids(rows *sql.Rows, loc *time.Location) ([]model.Kid, error) {
@@ -1062,7 +1248,7 @@ func scanKids(rows *sql.Rows, loc *time.Location) ([]model.Kid, error) {
 	for rows.Next() {
 		var k model.Kid
 		var dateStr string
-		if err := rows.Scan(&k.ID, &k.Name, &k.Balance, &k.Allowance, &dateStr, &k.BirthdayMonth, &k.BirthdayDay, &k.LastBirthdayYear); err != nil {
+		if err := rows.Scan(&k.ID, &k.Name, &k.Balance, &k.Allowance, &dateStr, &k.AllowanceDay, &k.BirthdayMonth, &k.BirthdayDay, &k.LastBirthdayYear); err != nil {
 			return nil, fmt.Errorf("scan child account: %w", err)
 		}
 
@@ -1115,11 +1301,9 @@ func scanNotes(rows *sql.Rows, loc *time.Location) ([]model.Note, error) {
 func parseSQLiteTime(s string, loc *time.Location) (time.Time, error) {
 	formats := []string{
 		time.RFC3339,
+		"2006-01-02 15:04:05Z07:00",
 		"2006-01-02 15:04:05",
 		"2006-01-02T15:04:05",
-		"2006-01-02T15:04:05Z07:00",
-		"2006-01-02 15:04:05Z07:00",
-		"2006-01-02 15:04:05-07:00",
 	}
 	for _, f := range formats {
 		if t, err := time.ParseInLocation(f, s, loc); err == nil {

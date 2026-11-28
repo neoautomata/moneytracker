@@ -57,6 +57,11 @@ func TestValidateKid(t *testing.T) {
 		{name: "control character in name", kid: Kid{Name: "Bob\n", Allowance: 1000}, wantErr: true},
 		{name: "name too long", kid: Kid{Name: strings.Repeat("k", 129), Allowance: 1000}, wantErr: true},
 		{name: "negative allowance", kid: Kid{Name: "Bob", Allowance: -100}, wantErr: true},
+		{name: "valid allowance day zero", kid: Kid{Name: "Bob", Allowance: 100, AllowanceDay: 0}, wantErr: false},
+		{name: "valid allowance day 1", kid: Kid{Name: "Bob", Allowance: 100, AllowanceDay: 1}, wantErr: false},
+		{name: "valid allowance day 31", kid: Kid{Name: "Bob", Allowance: 100, AllowanceDay: 31}, wantErr: false},
+		{name: "negative allowance day", kid: Kid{Name: "Bob", Allowance: 100, AllowanceDay: -1}, wantErr: true},
+		{name: "allowance day above 31", kid: Kid{Name: "Bob", Allowance: 100, AllowanceDay: 32}, wantErr: true},
 		{name: "valid birthday unset", kid: Kid{Name: "Bob", Allowance: 100, BirthdayMonth: 0, BirthdayDay: 0}, wantErr: false},
 		{name: "valid birthday set", kid: Kid{Name: "Bob", Allowance: 100, BirthdayMonth: 5, BirthdayDay: 20}, wantErr: false},
 		{name: "invalid birthday month only", kid: Kid{Name: "Bob", Allowance: 100, BirthdayMonth: 5, BirthdayDay: 0}, wantErr: true},
@@ -103,19 +108,26 @@ func TestValidateSettings(t *testing.T) {
 		{name: "leading space title", modify: func(s *Settings) { s.PageTitle = " Money Tracker" }, wantErr: true},
 		{name: "trailing space title", modify: func(s *Settings) { s.PageTitle = "Money Tracker " }, wantErr: true},
 		{name: "title control char", modify: func(s *Settings) { s.PageTitle = "Title\x00" }, wantErr: true},
+		{name: "title max length", modify: func(s *Settings) { s.PageTitle = strings.Repeat("t", 128) }, wantErr: false},
+		{name: "title exceeds max length", modify: func(s *Settings) { s.PageTitle = strings.Repeat("t", 129) }, wantErr: true},
 		{name: "empty currency", modify: func(s *Settings) { s.Currency = "" }, wantErr: true},
 		{name: "whitespace currency", modify: func(s *Settings) { s.Currency = "   " }, wantErr: true},
 		{name: "leading space currency", modify: func(s *Settings) { s.Currency = " CHF" }, wantErr: true},
 		{name: "trailing space currency", modify: func(s *Settings) { s.Currency = "CHF " }, wantErr: true},
 		{name: "currency control char", modify: func(s *Settings) { s.Currency = "CH\nF" }, wantErr: true},
+		{name: "currency max length", modify: func(s *Settings) { s.Currency = strings.Repeat("C", 16) }, wantErr: false},
+		{name: "currency exceeds max length", modify: func(s *Settings) { s.Currency = strings.Repeat("C", 17) }, wantErr: true},
 		{name: "empty author", modify: func(s *Settings) { s.AllowanceAuthor = "" }, wantErr: true},
 		{name: "whitespace author", modify: func(s *Settings) { s.AllowanceAuthor = "   " }, wantErr: true},
 		{name: "leading space author", modify: func(s *Settings) { s.AllowanceAuthor = " system" }, wantErr: true},
 		{name: "trailing space author", modify: func(s *Settings) { s.AllowanceAuthor = "system " }, wantErr: true},
 		{name: "author control char", modify: func(s *Settings) { s.AllowanceAuthor = "sys\x01" }, wantErr: true},
+		{name: "author max length", modify: func(s *Settings) { s.AllowanceAuthor = strings.Repeat("a", 128) }, wantErr: false},
+		{name: "author exceeds max length", modify: func(s *Settings) { s.AllowanceAuthor = strings.Repeat("a", 129) }, wantErr: true},
 		{name: "empty timezone", modify: func(s *Settings) { s.Timezone = "" }, wantErr: true},
 		{name: "whitespace timezone", modify: func(s *Settings) { s.Timezone = "   " }, wantErr: true},
 		{name: "padded timezone", modify: func(s *Settings) { s.Timezone = " Europe/Zurich " }, wantErr: true},
+		{name: "timezone exceeds max length", modify: func(s *Settings) { s.Timezone = strings.Repeat("Z", 129) }, wantErr: true},
 		{name: "invalid timezone", modify: func(s *Settings) { s.Timezone = "Invalid/Zone" }, wantErr: true},
 		{name: "zero default count", modify: func(s *Settings) { s.DefaultNoteCount = 0 }, wantErr: true},
 		{name: "max less than default", modify: func(s *Settings) { s.MaxNoteCount = 10; s.DefaultNoteCount = 20 }, wantErr: true},
@@ -569,4 +581,172 @@ func TestSettingsEffectiveSourceCurrenciesAndValidation(t *testing.T) {
 	if err := ValidateSettings(paddedSources); !errors.Is(err, errInvalidSettings) {
 		t.Fatalf("ValidateSettings with padded source currencies err = %v, want errInvalidSettings", err)
 	}
+}
+
+func TestValidateLastAllowance(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   time.Time
+		wantErr bool
+	}{
+		{name: "zero time", input: time.Time{}, wantErr: true},
+		{name: "year 0001", input: time.Date(1, time.January, 2, 0, 0, 0, 0, time.UTC), wantErr: true},
+		{name: "year 0026", input: time.Date(26, time.March, 1, 0, 0, 0, 0, time.UTC), wantErr: true},
+		{name: "year 1969", input: time.Date(1969, time.December, 31, 0, 0, 0, 0, time.UTC), wantErr: true},
+		{name: "year 1970 lower bound", input: time.Date(1970, time.January, 1, 0, 0, 0, 0, time.UTC), wantErr: false},
+		{name: "year 2026 normal", input: time.Date(2026, time.March, 15, 0, 0, 0, 0, time.UTC), wantErr: false},
+		{name: "year 9999 upper bound", input: time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC), wantErr: false},
+		{name: "year 10000 above upper bound", input: time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC), wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateLastAllowance(tc.input)
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalidKid) {
+					t.Fatalf("ValidateLastAllowance(%v) error = %v, want ErrInvalidKid", tc.input, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidateLastAllowance(%v) unexpected error: %v", tc.input, err)
+			}
+		})
+	}
+}
+
+func TestParseSourceCurrenciesMaxBoundary(t *testing.T) {
+	twentyCodes := []string{
+		"AUD", "BRL", "CAD", "CHF", "CNY",
+		"CZK", "DKK", "EUR", "GBP", "HKD",
+		"HUF", "INR", "JPY", "KRW", "MXN",
+		"NOK", "NZD", "PLN", "SEK", "USD",
+	}
+	if len(twentyCodes) != MaxSourceCurrencies {
+		t.Fatalf("test fixture has %d codes, want %d", len(twentyCodes), MaxSourceCurrencies)
+	}
+
+	got, err := ParseSourceCurrencies(strings.Join(twentyCodes, ","))
+	if err != nil {
+		t.Fatalf("ParseSourceCurrencies with %d items failed: %v", MaxSourceCurrencies, err)
+	}
+	if len(got) != MaxSourceCurrencies {
+		t.Fatalf("len(got) = %d, want %d", len(got), MaxSourceCurrencies)
+	}
+
+	twentyOneCodes := append(append([]string(nil), twentyCodes...), "ZAR")
+	_, err = ParseSourceCurrencies(strings.Join(twentyOneCodes, ","))
+	if !errors.Is(err, errInvalidSettings) {
+		t.Fatalf("ParseSourceCurrencies with %d items err = %v, want errInvalidSettings", len(twentyOneCodes), err)
+	}
+}
+
+func TestStartOfDayDSTFallBackAndPositiveSpringForward(t *testing.T) {
+	t.Run("fall-back ambiguous midnights return earliest instant", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			tz     string
+			year   int
+			month  time.Month
+			day    int
+			wantTZ bool
+		}{
+			{name: "Asia/Amman 2021-10-29", tz: "Asia/Amman", year: 2021, month: time.October, day: 29},
+			{name: "America/Havana 2025-11-02", tz: "America/Havana", year: 2025, month: time.November, day: 2},
+			{name: "Atlantic/Azores 2025-10-26", tz: "Atlantic/Azores", year: 2025, month: time.October, day: 26},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				loc, err := time.LoadLocation(tc.tz)
+				if err != nil {
+					t.Fatalf("LoadLocation(%q) failed: %v", tc.tz, err)
+				}
+
+				got := StartOfDay(tc.year, tc.month, tc.day, loc)
+				if got.Year() != tc.year || got.Month() != tc.month || got.Day() != tc.day {
+					t.Fatalf("StartOfDay = %v, want %d-%02d-%02d", got, tc.year, tc.month, tc.day)
+				}
+				if got.Hour() != 0 || got.Minute() != 0 || got.Second() != 0 {
+					t.Fatalf("StartOfDay = %v, want 00:00:00", got)
+				}
+
+				prev := got.Add(-time.Second)
+				if prev.Year() == tc.year && prev.Month() == tc.month && prev.Day() == tc.day {
+					t.Fatalf("StartOfDay = %v is not the earliest instant on date; %v is still on same date", got, prev)
+				}
+
+				later := got.Add(time.Hour)
+				if later.Year() != tc.year || later.Month() != tc.month || later.Day() != tc.day || later.Hour() != 0 {
+					t.Fatalf("expected ambiguous midnight 1h later, got %v", later)
+				}
+			})
+		}
+	})
+
+	t.Run("positive-offset spring-forward and non-15-minute jumps", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			tz         string
+			year       int
+			month      time.Month
+			day        int
+			wantHour   int
+			wantMinute int
+			wantSecond int
+		}{
+			{
+				name:       "Asia/Beirut midnight spring-forward",
+				tz:         "Asia/Beirut",
+				year:       2025,
+				month:      time.March,
+				day:        30,
+				wantHour:   1,
+				wantMinute: 0,
+				wantSecond: 0,
+			},
+			{
+				name:       "Africa/Cairo midnight spring-forward",
+				tz:         "Africa/Cairo",
+				year:       2025,
+				month:      time.April,
+				day:        25,
+				wantHour:   1,
+				wantMinute: 0,
+				wantSecond: 0,
+			},
+			{
+				name:       "Africa/Monrovia 1972 non-15-minute midnight jump",
+				tz:         "Africa/Monrovia",
+				year:       1972,
+				month:      time.January,
+				day:        7,
+				wantHour:   0,
+				wantMinute: 44,
+				wantSecond: 30,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				loc, err := time.LoadLocation(tc.tz)
+				if err != nil {
+					t.Fatalf("LoadLocation(%q) failed: %v", tc.tz, err)
+				}
+
+				got := StartOfDay(tc.year, tc.month, tc.day, loc)
+				if got.Year() != tc.year || got.Month() != tc.month || got.Day() != tc.day {
+					t.Fatalf("StartOfDay = %v, want %d-%02d-%02d", got, tc.year, tc.month, tc.day)
+				}
+				if got.Hour() != tc.wantHour || got.Minute() != tc.wantMinute || got.Second() != tc.wantSecond {
+					t.Fatalf("StartOfDay = %v, want %02d:%02d:%02d", got, tc.wantHour, tc.wantMinute, tc.wantSecond)
+				}
+
+				prev := got.Add(-time.Second)
+				if prev.Year() == tc.year && prev.Month() == tc.month && prev.Day() == tc.day {
+					t.Fatalf("StartOfDay = %v is not the earliest instant on date; %v is still on same date", got, prev)
+				}
+			})
+		}
+	})
 }

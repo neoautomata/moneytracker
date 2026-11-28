@@ -271,21 +271,21 @@ func TestProcessScheduledUpdates(t *testing.T) {
 
 	t.Run("empty kids no error", func(t *testing.T) {
 		now := time.Date(2026, time.May, 1, 0, 0, 0, 0, loc)
-		notes, err := ProcessScheduledUpdates(nil, now, loc, 500, "system")
+		notes, updated, err := ProcessScheduledUpdates(nil, now, loc, 500, "system")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if len(notes) != 0 {
-			t.Fatalf("expected 0 notes, got %d", len(notes))
+		if len(notes) != 0 || len(updated) != 0 {
+			t.Fatalf("expected 0 notes and 0 updated, got %d notes and %d updated", len(notes), len(updated))
 		}
 	})
 
 	t.Run("negative birthday increment error", func(t *testing.T) {
 		now := time.Date(2026, time.May, 1, 0, 0, 0, 0, loc)
 		kid := &model.Kid{ID: 1, Name: "Alice"}
-		_, err := ProcessScheduledUpdates([]*model.Kid{kid}, now, loc, -100, "system")
+		_, _, err := ProcessScheduledUpdates([]*model.Kid{kid}, now, loc, -100, "system")
 		if err == nil {
-			t.Fatal("expected error for negative birthday increment, got nil")
+			t.Fatal("expected error for negative birthday allowance increment, got nil")
 		}
 	})
 
@@ -315,9 +315,12 @@ func TestProcessScheduledUpdates(t *testing.T) {
 		now := time.Date(2026, time.March, 15, 0, 0, 0, 0, loc)
 		kids := []*model.Kid{alice, bob, charlie}
 
-		notes, err := ProcessScheduledUpdates(kids, now, loc, 0, "cron")
+		notes, updated, err := ProcessScheduledUpdates(kids, now, loc, 0, "cron")
 		if err != nil {
 			t.Fatalf("ProcessScheduledUpdates error: %v", err)
+		}
+		if len(updated) != 3 {
+			t.Fatalf("expected 3 updated kids, got %d", len(updated))
 		}
 
 		if len(notes) != 2 {
@@ -341,7 +344,7 @@ func TestProcessScheduledUpdates(t *testing.T) {
 
 	t.Run("same-day birthday and monthly allowance rule", func(t *testing.T) {
 		// Alice has a birthday on March 1 and a monthly allowance due on March 1.
-		// The birthday increment applies first so the March allowance uses the increased amount.
+		// The birthday allowance increment applies first so the March allowance uses the increased amount.
 		alice := &model.Kid{
 			ID:               1,
 			Name:             "Alice",
@@ -354,7 +357,7 @@ func TestProcessScheduledUpdates(t *testing.T) {
 		}
 
 		now := time.Date(2026, time.March, 15, 0, 0, 0, 0, loc)
-		notes, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 200, "system")
+		notes, _, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 200, "system")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -404,7 +407,7 @@ func TestProcessScheduledUpdates(t *testing.T) {
 		}
 
 		now2026 := time.Date(2026, time.March, 1, 0, 0, 0, 0, loc)
-		notes, err := ProcessScheduledUpdates([]*model.Kid{alice}, now2026, loc, 100, "system")
+		notes, _, err := ProcessScheduledUpdates([]*model.Kid{alice}, now2026, loc, 100, "system")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -430,7 +433,7 @@ func TestProcessScheduledUpdates(t *testing.T) {
 			LastBirthdayYear: 2027,
 		}
 		now2028 := time.Date(2028, time.March, 1, 0, 0, 0, 0, loc)
-		notes2028, err := ProcessScheduledUpdates([]*model.Kid{bob}, now2028, loc, 150, "system")
+		notes2028, _, err := ProcessScheduledUpdates([]*model.Kid{bob}, now2028, loc, 150, "system")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -463,7 +466,7 @@ func TestProcessScheduledUpdates(t *testing.T) {
 		}
 
 		now := time.Date(2026, time.April, 5, 0, 0, 0, 0, loc)
-		notes, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 500, "system")
+		notes, _, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 500, "system")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -522,7 +525,7 @@ func TestProcessScheduledUpdates(t *testing.T) {
 		}
 
 		now := time.Date(2025, time.June, 1, 0, 0, 0, 0, loc)
-		notes, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 200, "system")
+		notes, _, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 200, "system")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -557,13 +560,16 @@ func TestProcessScheduledUpdates(t *testing.T) {
 		}
 
 		now := time.Date(2026, time.June, 1, 0, 0, 0, 0, loc)
-		notes, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 0, "system")
+		notes, updated, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 0, "system")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
 		if len(notes) != 0 {
 			t.Fatalf("expected 0 notes, got %d", len(notes))
+		}
+		if len(updated) != 1 {
+			t.Fatalf("expected 1 updated kid, got %d", len(updated))
 		}
 		if alice.LastBirthdayYear != 2026 {
 			t.Errorf("alice.LastBirthdayYear = %d, want 2026", alice.LastBirthdayYear)
@@ -586,7 +592,7 @@ func TestProcessScheduledUpdates(t *testing.T) {
 		}
 
 		now := time.Date(2026, time.February, 15, 0, 0, 0, 0, loc)
-		notes, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 500, "system")
+		notes, _, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 500, "system")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -618,7 +624,7 @@ func TestProcessScheduledUpdates(t *testing.T) {
 		}
 
 		now := time.Date(2026, time.March, 15, 0, 0, 0, 0, loc)
-		notes, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 500, "system")
+		notes, updated, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 500, "system")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -626,13 +632,16 @@ func TestProcessScheduledUpdates(t *testing.T) {
 		if len(notes) != 0 {
 			t.Fatalf("expected 0 notes, got %d", len(notes))
 		}
+		if len(updated) != 1 {
+			t.Fatalf("expected 1 updated kid, got %d", len(updated))
+		}
 		if alice.LastBirthdayYear != 2026 {
 			t.Errorf("alice.LastBirthdayYear = %d, want 2026", alice.LastBirthdayYear)
 		}
 	})
 
 	t.Run("allowance addition overflow error", func(t *testing.T) {
-		// A birthday increment causes balance overflow.
+		// A birthday allowance increment causes allowance overflow.
 		alice := &model.Kid{
 			ID:               1,
 			Name:             "Alice",
@@ -645,12 +654,18 @@ func TestProcessScheduledUpdates(t *testing.T) {
 		}
 
 		now := time.Date(2026, time.June, 1, 0, 0, 0, 0, loc)
-		_, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 20, "system")
+		notes, updated, err := ProcessScheduledUpdates([]*model.Kid{alice}, now, loc, 20, "system")
 		if err == nil {
 			t.Fatal("expected overflow error, got nil")
 		}
 		if !errors.Is(err, money.ErrAmountOverflow) {
 			t.Errorf("expected ErrAmountOverflow, got %v", err)
+		}
+		if len(notes) != 0 || len(updated) != 0 {
+			t.Errorf("expected 0 notes and 0 updated on error, got %d notes and %d updated", len(notes), len(updated))
+		}
+		if alice.Allowance != math.MaxInt64-10 || alice.LastBirthdayYear != 2025 {
+			t.Errorf("overflowing kid was mutated: %+v", alice)
 		}
 	})
 
@@ -663,9 +678,18 @@ func TestProcessScheduledUpdates(t *testing.T) {
 			LastAllowance: time.Date(2026, time.January, 1, 0, 0, 0, 0, loc),
 		}
 		now := time.Date(2026, time.February, 15, 0, 0, 0, 0, loc)
-		_, err := ProcessScheduledUpdates([]*model.Kid{k}, now, loc, 0, "system")
+		notes, updated, err := ProcessScheduledUpdates([]*model.Kid{k}, now, loc, 0, "system")
 		if err == nil {
 			t.Fatal("expected overflow error, got nil")
+		}
+		if !errors.Is(err, money.ErrAmountOverflow) {
+			t.Errorf("expected ErrAmountOverflow, got %v", err)
+		}
+		if len(notes) != 0 || len(updated) != 0 {
+			t.Errorf("expected 0 notes and 0 updated, got %d and %d", len(notes), len(updated))
+		}
+		if k.Balance != math.MaxInt64-10 {
+			t.Errorf("overflowing kid balance mutated: %d", k.Balance)
 		}
 	})
 }
@@ -778,7 +802,7 @@ func TestDSTSpringForwardPaydayPreservation(t *testing.T) {
 				t.Fatalf("HasDueUpdates = %v, want %v", gotDue, tc.wantDue)
 			}
 
-			notes, err := ProcessScheduledUpdates([]*model.Kid{kid}, tc.now, havana, tc.bdayIncrement, "system")
+			notes, _, err := ProcessScheduledUpdates([]*model.Kid{kid}, tc.now, havana, tc.bdayIncrement, "system")
 			if err != nil {
 				t.Fatalf("ProcessScheduledUpdates unexpected error: %v", err)
 			}
@@ -817,7 +841,7 @@ func TestNilLocationDefaultsToUTC(t *testing.T) {
 		t.Fatal("HasDueUpdates with nil location returned false, want true")
 	}
 
-	notes, err := ProcessScheduledUpdates([]*model.Kid{kid}, now, nil, 0, "system")
+	notes, _, err := ProcessScheduledUpdates([]*model.Kid{kid}, now, nil, 0, "system")
 	if err != nil {
 		t.Fatalf("ProcessScheduledUpdates with nil location failed: %v", err)
 	}
@@ -830,4 +854,250 @@ func TestNilLocationDefaultsToUTC(t *testing.T) {
 	if !kid.LastAllowance.Equal(time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)) {
 		t.Errorf("LastAllowance = %v, want 2026-03-01 UTC", kid.LastAllowance)
 	}
+}
+
+func TestMonthlyPaydayAnchorPreservation(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Zurich")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kid := &model.Kid{
+		ID:            1,
+		Name:          "Alice",
+		Balance:       0,
+		Allowance:     500,
+		LastAllowance: time.Date(2025, time.January, 31, 0, 0, 0, 0, loc),
+		AllowanceDay:  31,
+	}
+
+	now := time.Date(2025, time.June, 5, 0, 0, 0, 0, loc)
+	notes, updated, err := ProcessScheduledUpdates([]*model.Kid{kid}, now, loc, 0, "system")
+	if err != nil {
+		t.Fatalf("ProcessScheduledUpdates error: %v", err)
+	}
+	if len(updated) != 1 {
+		t.Fatalf("len(updated) = %d, want 1", len(updated))
+	}
+
+	wantDates := []time.Time{
+		time.Date(2025, time.February, 28, 0, 0, 0, 0, loc),
+		time.Date(2025, time.March, 31, 0, 0, 0, 0, loc),
+		time.Date(2025, time.April, 30, 0, 0, 0, 0, loc),
+		time.Date(2025, time.May, 31, 0, 0, 0, 0, loc),
+	}
+	if len(notes) != len(wantDates) {
+		t.Fatalf("len(notes) = %d, want %d", len(notes), len(wantDates))
+	}
+	for i, wantDate := range wantDates {
+		if !notes[i].Created.Equal(wantDate) {
+			t.Errorf("notes[%d].Created = %v, want %v", i, notes[i].Created, wantDate)
+		}
+	}
+	if !kid.LastAllowance.Equal(wantDates[len(wantDates)-1]) {
+		t.Errorf("kid.LastAllowance = %v, want %v", kid.LastAllowance, wantDates[len(wantDates)-1])
+	}
+	if kid.AllowanceDay != 31 {
+		t.Errorf("kid.AllowanceDay = %d, want 31", kid.AllowanceDay)
+	}
+	if kid.Balance != 2000 {
+		t.Errorf("kid.Balance = %d, want 2000", kid.Balance)
+	}
+
+	// Verify step-by-step progression when AllowanceDay starts at 0 (backfilled from Jan 31).
+	stepKid := &model.Kid{
+		ID:            2,
+		Name:          "Bob",
+		Balance:       0,
+		Allowance:     500,
+		LastAllowance: time.Date(2025, time.January, 31, 0, 0, 0, 0, loc),
+		AllowanceDay:  0,
+	}
+	for _, step := range []struct {
+		now      time.Time
+		wantDate time.Time
+	}{
+		{now: time.Date(2025, time.March, 1, 0, 0, 0, 0, loc), wantDate: time.Date(2025, time.February, 28, 0, 0, 0, 0, loc)},
+		{now: time.Date(2025, time.April, 1, 0, 0, 0, 0, loc), wantDate: time.Date(2025, time.March, 31, 0, 0, 0, 0, loc)},
+		{now: time.Date(2025, time.May, 1, 0, 0, 0, 0, loc), wantDate: time.Date(2025, time.April, 30, 0, 0, 0, 0, loc)},
+		{now: time.Date(2025, time.June, 1, 0, 0, 0, 0, loc), wantDate: time.Date(2025, time.May, 31, 0, 0, 0, 0, loc)},
+	} {
+		stepNotes, _, err := ProcessScheduledUpdates([]*model.Kid{stepKid}, step.now, loc, 0, "system")
+		if err != nil {
+			t.Fatalf("step %v error: %v", step.now, err)
+		}
+		if len(stepNotes) != 1 || !stepNotes[0].Created.Equal(step.wantDate) {
+			t.Fatalf("step %v notes = %+v, want single note on %v", step.now, stepNotes, step.wantDate)
+		}
+		if stepKid.AllowanceDay != 31 {
+			t.Fatalf("step %v AllowanceDay = %d, want 31", step.now, stepKid.AllowanceDay)
+		}
+	}
+}
+
+func TestHasDueUpdatesEdgeCases(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Zurich")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, time.March, 15, 12, 0, 0, 0, loc)
+
+	t.Run("zero LastBirthdayYear on exact birthday returns true", func(t *testing.T) {
+		kid := &model.Kid{
+			ID:               1,
+			Name:             "Alice",
+			LastAllowance:    time.Date(2026, time.March, 1, 0, 0, 0, 0, loc),
+			BirthdayMonth:    3,
+			BirthdayDay:      15,
+			LastBirthdayYear: 0,
+		}
+		if !HasDueUpdates([]*model.Kid{kid}, now, loc) {
+			t.Fatal("HasDueUpdates with LastBirthdayYear == 0 on exact birthday = false, want true")
+		}
+	})
+
+	t.Run("zero LastAllowance returns false", func(t *testing.T) {
+		kid := &model.Kid{
+			ID:            1,
+			Name:          "ZeroDate",
+			LastAllowance: time.Time{},
+		}
+		if HasDueUpdates([]*model.Kid{kid}, now, loc) {
+			t.Fatal("HasDueUpdates with zero LastAllowance = true, want false")
+		}
+	})
+
+	t.Run("future LastAllowance returns false", func(t *testing.T) {
+		kid := &model.Kid{
+			ID:            1,
+			Name:          "FutureKid",
+			LastAllowance: time.Date(2027, time.January, 1, 0, 0, 0, 0, loc),
+		}
+		if HasDueUpdates([]*model.Kid{kid}, now, loc) {
+			t.Fatal("HasDueUpdates with future LastAllowance = true, want false")
+		}
+	})
+}
+
+func TestProcessScheduledUpdatesGuardsAndIsolation(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Zurich")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, time.March, 15, 12, 0, 0, 0, loc)
+
+	t.Run("zero LastAllowance returns error", func(t *testing.T) {
+		kid := &model.Kid{ID: 1, Name: "ZeroDate", Allowance: 500}
+		notes, updated, err := ProcessScheduledUpdates([]*model.Kid{kid}, now, loc, 0, "system")
+		if !errors.Is(err, model.ErrInvalidKid) {
+			t.Fatalf("error = %v, want ErrInvalidKid", err)
+		}
+		if len(notes) != 0 || len(updated) != 0 {
+			t.Fatalf("expected 0 notes and 0 updated, got %d and %d", len(notes), len(updated))
+		}
+	})
+
+	t.Run("historical catch-up exceeds schedule limit", func(t *testing.T) {
+		kid := &model.Kid{
+			ID:            7,
+			Name:          "Ancient",
+			Balance:       100,
+			Allowance:     10,
+			LastAllowance: time.Date(1900, time.January, 1, 0, 0, 0, 0, loc),
+		}
+		orig := *kid
+		notes, updated, err := ProcessScheduledUpdates([]*model.Kid{kid}, now, loc, 0, "system")
+		if !errors.Is(err, ErrScheduleLimitExceeded) {
+			t.Fatalf("error = %v, want ErrScheduleLimitExceeded", err)
+		}
+		if len(notes) != 0 || len(updated) != 0 {
+			t.Fatalf("expected 0 notes and 0 updated, got %d and %d", len(notes), len(updated))
+		}
+		if *kid != orig {
+			t.Fatalf("kid mutated after limit error: got %+v, want %+v", *kid, orig)
+		}
+	})
+
+	t.Run("future LastAllowance makes no changes", func(t *testing.T) {
+		kid := &model.Kid{
+			ID:            2,
+			Name:          "Future",
+			Balance:       1000,
+			Allowance:     500,
+			LastAllowance: time.Date(2027, time.January, 1, 0, 0, 0, 0, loc),
+		}
+		orig := *kid
+		notes, updated, err := ProcessScheduledUpdates([]*model.Kid{kid}, now, loc, 0, "system")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(notes) != 0 || len(updated) != 0 {
+			t.Fatalf("expected 0 notes and 0 updated, got %d and %d", len(notes), len(updated))
+		}
+		if *kid != orig {
+			t.Fatalf("future kid mutated: got %+v, want %+v", *kid, orig)
+		}
+	})
+
+	t.Run("negative kid allowance returns error and leaves kid untouched", func(t *testing.T) {
+		kid := &model.Kid{
+			ID:            3,
+			Name:          "Negative",
+			Balance:       1000,
+			Allowance:     -500,
+			LastAllowance: time.Date(2026, time.January, 1, 0, 0, 0, 0, loc),
+		}
+		orig := *kid
+		notes, updated, err := ProcessScheduledUpdates([]*model.Kid{kid}, now, loc, 0, "system")
+		if !errors.Is(err, model.ErrInvalidKid) {
+			t.Fatalf("error = %v, want ErrInvalidKid", err)
+		}
+		if len(notes) != 0 || len(updated) != 0 {
+			t.Fatalf("expected 0 notes and 0 updated, got %d and %d", len(notes), len(updated))
+		}
+		if *kid != orig {
+			t.Fatalf("negative-allowance kid mutated: got %+v, want %+v", *kid, orig)
+		}
+	})
+
+	t.Run("one kid overflowing does not mutate it or block another kid", func(t *testing.T) {
+		overflowKid := &model.Kid{
+			ID:            10,
+			Name:          "OverflowKid",
+			Balance:       math.MaxInt64 - 100,
+			Allowance:     500,
+			LastAllowance: time.Date(2026, time.January, 1, 0, 0, 0, 0, loc),
+		}
+		overflowOrig := *overflowKid
+
+		healthyKid := &model.Kid{
+			ID:            11,
+			Name:          "HealthyKid",
+			Balance:       1000,
+			Allowance:     500,
+			LastAllowance: time.Date(2026, time.January, 1, 0, 0, 0, 0, loc),
+		}
+
+		notes, updated, err := ProcessScheduledUpdates([]*model.Kid{overflowKid, healthyKid}, now, loc, 0, "system")
+		if !errors.Is(err, money.ErrAmountOverflow) {
+			t.Fatalf("error = %v, want ErrAmountOverflow", err)
+		}
+		if *overflowKid != overflowOrig {
+			t.Fatalf("overflowKid mutated: got %+v, want %+v", *overflowKid, overflowOrig)
+		}
+		if len(updated) != 1 || updated[0].ID != healthyKid.ID {
+			t.Fatalf("updated = %+v, want only healthyKid", updated)
+		}
+		if healthyKid.Balance != 2000 {
+			t.Fatalf("healthyKid.Balance = %d, want 2000", healthyKid.Balance)
+		}
+		if len(notes) != 2 {
+			t.Fatalf("len(notes) = %d, want 2", len(notes))
+		}
+		for _, n := range notes {
+			if len(n.Ledger) != 1 || n.Ledger[0].KidID != healthyKid.ID {
+				t.Fatalf("unexpected ledger entry in note %q: %+v", n.Value, n.Ledger)
+			}
+		}
+	})
 }

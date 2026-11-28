@@ -24,10 +24,11 @@ func ParseAmount(s string) (int64, error) {
 	}
 
 	negative := false
-	if s[0] == '-' {
+	switch s[0] {
+	case '-':
 		negative = true
 		s = s[1:]
-	} else if s[0] == '+' {
+	case '+':
 		s = s[1:]
 	}
 
@@ -64,14 +65,17 @@ func ParseAmount(s string) (int64, error) {
 		}
 	}
 
-	var intUnits uint64
-	const maxUint64 = ^uint64(0)
 	for i := 0; i < len(intPart); i++ {
 		c := intPart[i]
 		if c < '0' || c > '9' {
 			return 0, errInvalidAmount
 		}
-		digit := uint64(c - '0')
+	}
+
+	var intUnits uint64
+	const maxUint64 = ^uint64(0)
+	for i := 0; i < len(intPart); i++ {
+		digit := uint64(intPart[i] - '0')
 		if intUnits > (maxUint64-digit)/10 {
 			return 0, ErrAmountOverflow
 		}
@@ -112,7 +116,7 @@ func FormatBalance(bal int64) string {
 	return formatMinorUnits(bal, "", "-")
 }
 
-// FormatDelta formats minor currency units into a signed decimal difference string.
+// FormatDelta formats minor currency units into a signed decimal string that shows the difference.
 func FormatDelta(delta int64) string {
 	return formatMinorUnits(delta, "+ ", "- ")
 }

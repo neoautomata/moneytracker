@@ -6,10 +6,23 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func noEnv(string) (string, bool) {
+	return "", false
+}
+
+func mapEnv(m map[string]string) func(string) (string, bool) {
+	return func(k string) (string, bool) {
+		v, ok := m[k]
+		return v, ok
+	}
+}
 
 func TestParseConfigSuccess(t *testing.T) {
 	tempDir := t.TempDir()
@@ -26,6 +39,7 @@ func TestParseConfigSuccess(t *testing.T) {
 		"--tailscale_hostname", "custom-host",
 		"--auth_header", "X-Custom-Auth",
 		"--trusted_proxies", "127.0.0.1,10.0.0.0/8,::1",
+		"--trusted_proxy_tags", "tag:proxy,TAG:Edge-01",
 		"--timezone", "America/New_York",
 		"--currency", "USD",
 		"--page_title", "Family Bank",
@@ -41,7 +55,7 @@ func TestParseConfigSuccess(t *testing.T) {
 		"--v", "1",
 	}
 
-	cfg, err := Parse(args, func(string) string { return "" })
+	cfg, err := Parse(args, noEnv)
 	if err != nil {
 		t.Fatalf("Parse unexpected error: %v", err)
 	}
@@ -51,6 +65,9 @@ func TestParseConfigSuccess(t *testing.T) {
 	}
 	if cfg.ListenMode != "tsnet" {
 		t.Errorf("ListenMode = %q, want %q", cfg.ListenMode, "tsnet")
+	}
+	if cfg.ListenAddr != ":80" {
+		t.Errorf("ListenAddr = %q, want %q", cfg.ListenAddr, ":80")
 	}
 	if cfg.TailscaleHostname != "custom-host" {
 		t.Errorf("TailscaleHostname = %q, want %q", cfg.TailscaleHostname, "custom-host")
@@ -63,6 +80,10 @@ func TestParseConfigSuccess(t *testing.T) {
 	}
 	if cfg.TrustedProxies[0] != netip.MustParsePrefix("127.0.0.1/32") {
 		t.Errorf("Prefix 0 = %v, want 127.0.0.1/32", cfg.TrustedProxies[0])
+	}
+	wantTags := []string{"tag:proxy", "tag:edge-01"}
+	if !slices.Equal(cfg.TrustedProxyTags, wantTags) {
+		t.Errorf("TrustedProxyTags = %v, want %v", cfg.TrustedProxyTags, wantTags)
 	}
 	if cfg.Timezone != "America/New_York" {
 		t.Errorf("Timezone = %q, want America/New_York", cfg.Timezone)
@@ -105,6 +126,47 @@ func TestParseConfigSuccess(t *testing.T) {
 	}
 }
 
+func TestParseDefaultsAndNilLookupEnv(t *testing.T) {
+	dbFile := filepath.Join(t.TempDir(), "defaults.db")
+
+	// Set a process environment variable to verify nil lookupEnv treats all variables as unset.
+	t.Setenv("MONEYTRACKER_CURRENCY", "JPY")
+	t.Setenv("MONEYTRACKER_LISTEN_ADDR", "0.0.0.0:9999")
+
+	cfg, err := Parse([]string{"--db_path", dbFile}, nil)
+	if err != nil {
+		t.Fatalf("Parse with nil lookupEnv failed: %v", err)
+	}
+
+	if cfg.ListenMode != "tcp" {
+		t.Errorf("ListenMode = %q, want tcp", cfg.ListenMode)
+	}
+	if cfg.ListenAddr != "127.0.0.1:8080" {
+		t.Errorf("ListenAddr = %q, want 127.0.0.1:8080", cfg.ListenAddr)
+	}
+	if cfg.TailscaleHostname != "mt" {
+		t.Errorf("TailscaleHostname = %q, want mt", cfg.TailscaleHostname)
+	}
+	if cfg.AuthHeader != "X-Webauth-User" {
+		t.Errorf("AuthHeader = %q, want X-Webauth-User", cfg.AuthHeader)
+	}
+	if cfg.Currency != "CHF" {
+		t.Errorf("Currency = %q, want CHF", cfg.Currency)
+	}
+	if cfg.SourceCurrencies != "USD" {
+		t.Errorf("SourceCurrencies = %q, want USD", cfg.SourceCurrencies)
+	}
+	if cfg.ReadTimeout != 15*time.Second {
+		t.Errorf("ReadTimeout = %v, want 15s", cfg.ReadTimeout)
+	}
+	if cfg.WriteTimeout != 15*time.Second {
+		t.Errorf("WriteTimeout = %v, want 15s", cfg.WriteTimeout)
+	}
+	if cfg.ShutdownTimeout != 10*time.Second {
+		t.Errorf("ShutdownTimeout = %v, want 10s", cfg.ShutdownTimeout)
+	}
+}
+
 func TestEnvPrecedence(t *testing.T) {
 	tempDir := t.TempDir()
 	dbFromEnv := filepath.Join(tempDir, "env.db")
@@ -117,10 +179,10 @@ func TestEnvPrecedence(t *testing.T) {
 		"MONEYTRACKER_ADD_ADMIN":          "eve",
 		"MONEYTRACKER_BIRTHDAY_INCREMENT": "15.00",
 	}
-	getenv := func(k string) string { return envMap[k] }
+	lookupEnv := mapEnv(envMap)
 
 	// CLI flags override environment variables.
-	cfg, err := Parse([]string{"--db_path", dbFromFlag, "--currency", "GBP"}, getenv)
+	cfg, err := Parse([]string{"--db_path", dbFromFlag, "--currency", "GBP"}, lookupEnv)
 	if err != nil {
 		t.Fatalf("Parse error: %v", err)
 	}
@@ -135,7 +197,7 @@ func TestEnvPrecedence(t *testing.T) {
 	}
 
 	// Without flags, the parser uses environment variables.
-	cfg2, err := Parse([]string{}, getenv)
+	cfg2, err := Parse([]string{}, lookupEnv)
 	if err != nil {
 		t.Fatalf("Parse error: %v", err)
 	}
@@ -150,6 +212,98 @@ func TestEnvPrecedence(t *testing.T) {
 	}
 	if cfg2.BirthdayAllowanceIncrement != 1500 {
 		t.Errorf("BirthdayAllowanceIncrement = %d, want env value 1500", cfg2.BirthdayAllowanceIncrement)
+	}
+}
+
+func TestEmptyCLIFlagOverridesEnv(t *testing.T) {
+	tempDir := t.TempDir()
+	validDB := filepath.Join(tempDir, "override.db")
+	tsDir := filepath.Join(tempDir, "ts")
+	if err := os.Mkdir(tsDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"MONEYTRACKER_DB_PATH":            validDB,
+		"MONEYTRACKER_ADD_USER":           "alice",
+		"MONEYTRACKER_ADD_ADMIN":          "bob",
+		"MONEYTRACKER_TRUSTED_PROXIES":    "127.0.0.1,10.0.0.0/8",
+		"MONEYTRACKER_TRUSTED_PROXY_TAGS": "tag:proxy,tag:edge",
+		"MONEYTRACKER_SOURCE_CURRENCIES":  "USD,EUR",
+		"MONEYTRACKER_TAILSCALE_DIR":      tsDir,
+	}
+
+	cfg, err := Parse([]string{
+		"--add_user", "",
+		"--add_admin", "",
+		"--trusted_proxies", "",
+		"--trusted_proxy_tags", "",
+		"--source_currencies", "",
+		"--tailscale_dir", "",
+	}, mapEnv(env))
+	if err != nil {
+		t.Fatalf("Parse with empty CLI overrides failed: %v", err)
+	}
+
+	if cfg.AddUser != "" {
+		t.Errorf("AddUser = %q, want empty", cfg.AddUser)
+	}
+	if cfg.AddAdmin != "" {
+		t.Errorf("AddAdmin = %q, want empty", cfg.AddAdmin)
+	}
+	if len(cfg.TrustedProxies) != 0 {
+		t.Errorf("TrustedProxies = %v, want empty", cfg.TrustedProxies)
+	}
+	if len(cfg.TrustedProxyTags) != 0 {
+		t.Errorf("TrustedProxyTags = %v, want empty", cfg.TrustedProxyTags)
+	}
+	if cfg.SourceCurrencies != "" {
+		t.Errorf("SourceCurrencies = %q, want empty", cfg.SourceCurrencies)
+	}
+	if cfg.TailscaleDir != "" {
+		t.Errorf("TailscaleDir = %q, want empty", cfg.TailscaleDir)
+	}
+	if cfg.ListenMode != "tcp" {
+		t.Errorf("ListenMode = %q, want tcp when tailscale_dir cleared", cfg.ListenMode)
+	}
+
+	// Empty --db_path CLI flag overrides MONEYTRACKER_DB_PATH and fails with errMissingDBPath.
+	_, err = Parse([]string{"--db_path", ""}, mapEnv(env))
+	if !errors.Is(err, errMissingDBPath) {
+		t.Fatalf("Parse(--db_path '') err = %v, want errMissingDBPath", err)
+	}
+}
+
+func TestUnexpectedPositionalArguments(t *testing.T) {
+	validDB := filepath.Join(t.TempDir(), "pos.db")
+
+	tests := []struct {
+		name         string
+		args         []string
+		wantContains string
+	}{
+		{
+			name:         "stray positional before flag",
+			args:         []string{"--db_path", validDB, "stray", "--trusted_proxies", "127.0.0.1"},
+			wantContains: "stray",
+		},
+		{
+			name:         "trailing positional argument",
+			args:         []string{"--db_path", validDB, "unexpected"},
+			wantContains: "unexpected",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(tc.args, noEnv)
+			if !errors.Is(err, errInvalidConfig) {
+				t.Fatalf("Parse(%v) err = %v, want errInvalidConfig", tc.args, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantContains) {
+				t.Errorf("error %q does not list %q", err.Error(), tc.wantContains)
+			}
+		})
 	}
 }
 
@@ -168,10 +322,12 @@ func TestValidationErrors(t *testing.T) {
 	}{
 		{name: "missing db path", args: []string{}, wantErr: true},
 		{name: "whitespace db path", args: []string{"--db_path", "   "}, wantErr: true},
+		{name: "padded db path", args: []string{"--db_path", " " + validDB + " "}, wantErr: true},
 		{name: "db path is a directory", args: []string{"--db_path", tempDir}, wantErr: true},
 		{name: "db path has nul byte", args: []string{"--db_path", "test\x00.db"}, wantErr: true},
 		{name: "tsnet without tailscale_dir", args: []string{"--db_path", validDB, "--listen_mode", "tsnet"}, wantErr: true},
 		{name: "whitespace tailscale_dir", args: []string{"--db_path", validDB, "--tailscale_dir", "   "}, wantErr: true},
+		{name: "padded tailscale_dir", args: []string{"--db_path", validDB, "--tailscale_dir", " " + tempDir + " "}, wantErr: true},
 		{name: "tailscale_dir is regular file", args: []string{"--db_path", validDB, "--listen_mode", "tsnet", "--tailscale_dir", regularTSFile}, wantErr: true},
 		{name: "invalid listen mode", args: []string{"--db_path", validDB, "--listen_mode", "udp"}, wantErr: true},
 		{name: "invalid auth header", args: []string{"--db_path", validDB, "--auth_header", "Bad Header:"}, wantErr: true},
@@ -208,7 +364,7 @@ func TestValidationErrors(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Parse(tc.args, func(string) string { return "" })
+			_, err := Parse(tc.args, noEnv)
 			if tc.wantErr && err == nil {
 				t.Fatalf("Parse(%v) expected error, got nil", tc.args)
 			}
@@ -217,10 +373,260 @@ func TestValidationErrors(t *testing.T) {
 			}
 		})
 	}
+
+	// Check consistent verbosity level wording in error message.
+	_, err := Parse([]string{"--db_path", validDB, "--v", "3"}, noEnv)
+	if err == nil || !strings.Contains(err.Error(), "verbosity level") {
+		t.Errorf("invalid --v error = %v, want verbosity level", err)
+	}
+}
+
+func TestListenAddrValidation(t *testing.T) {
+	validDB := filepath.Join(t.TempDir(), "listen.db")
+
+	validCases := []string{
+		"127.0.0.1:8080",
+		":80",
+		":0",
+		"127.0.0.1:65535",
+		"[::1]:8080",
+		"localhost:http",
+	}
+	for _, addr := range validCases {
+		t.Run("valid_"+addr, func(t *testing.T) {
+			cfg, err := Parse([]string{"--db_path", validDB, "--listen_addr", addr}, noEnv)
+			if err != nil {
+				t.Fatalf("Parse(--listen_addr %q) unexpected error: %v", addr, err)
+			}
+			if cfg.ListenAddr != addr {
+				t.Errorf("ListenAddr = %q, want %q", cfg.ListenAddr, addr)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		addr string
+	}{
+		{name: "empty", addr: ""},
+		{name: "spaces only", addr: "   "},
+		{name: "leading space", addr: " 127.0.0.1:8080"},
+		{name: "trailing space", addr: "127.0.0.1:8080 "},
+		{name: "space in port", addr: "127.0.0.1: 8080"},
+		{name: "space in host", addr: "bad host:8080"},
+		{name: "missing port", addr: "127.0.0.1"},
+		{name: "empty port", addr: "127.0.0.1:"},
+		{name: "port above 65535", addr: ":65536"},
+		{name: "negative port", addr: ":-1"},
+		{name: "plus sign port", addr: ":+80"},
+		{name: "unknown service port", addr: ":not-a-valid-port"},
+		{name: "unbracketed ipv6", addr: "::1:8080"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			_, err := Parse([]string{"--db_path", validDB, "--listen_addr", tc.addr}, noEnv)
+			if !errors.Is(err, errInvalidConfig) {
+				t.Fatalf("Parse(--listen_addr %q) err = %v, want errInvalidConfig", tc.addr, err)
+			}
+		})
+	}
+}
+
+func TestTailscaleHostnameValidation(t *testing.T) {
+	validDB := filepath.Join(t.TempDir(), "tshost.db")
+
+	validCases := []string{
+		"mt",
+		"a",
+		"1",
+		"my-host-01",
+		strings.Repeat("a", 63),
+	}
+	for _, host := range validCases {
+		t.Run("valid_"+host, func(t *testing.T) {
+			cfg, err := Parse([]string{"--db_path", validDB, "--tailscale_hostname", host}, noEnv)
+			if err != nil {
+				t.Fatalf("Parse(--tailscale_hostname %q) unexpected error: %v", host, err)
+			}
+			if cfg.TailscaleHostname != host {
+				t.Errorf("TailscaleHostname = %q, want %q", cfg.TailscaleHostname, host)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		host string
+	}{
+		{name: "empty", host: ""},
+		{name: "spaces only", host: "   "},
+		{name: "leading space", host: " mt"},
+		{name: "trailing space", host: "mt "},
+		{name: "internal space", host: "my host"},
+		{name: "leading hyphen", host: "-mt"},
+		{name: "trailing hyphen", host: "mt-"},
+		{name: "single hyphen", host: "-"},
+		{name: "exceeds 63 chars", host: strings.Repeat("a", 64)},
+		{name: "contains dot", host: "mt.local"},
+		{name: "contains underscore", host: "mt_1"},
+		{name: "non-ascii", host: "mü"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			_, err := Parse([]string{"--db_path", validDB, "--tailscale_hostname", tc.host}, noEnv)
+			if !errors.Is(err, errInvalidConfig) {
+				t.Fatalf("Parse(--tailscale_hostname %q) err = %v, want errInvalidConfig", tc.host, err)
+			}
+		})
+	}
+}
+
+func TestAuthHeaderValidation(t *testing.T) {
+	validDB := filepath.Join(t.TempDir(), "auth.db")
+
+	// Valid RFC 9110 tokens canonicalize and succeed.
+	validHeaders := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "x-webauth-user", want: "X-Webauth-User"},
+		{raw: "Remote-User", want: "Remote-User"},
+		{raw: "X-Auth_User.1", want: "X-Auth_user.1"},
+		{raw: "X-Token!#$%&'*+-.^_`|~", want: "X-Token!#$%&'*+-.^_`|~"},
+	}
+	for _, tc := range validHeaders {
+		t.Run("valid_"+tc.raw, func(t *testing.T) {
+			cfg, err := Parse([]string{"--db_path", validDB, "--auth_header", tc.raw}, noEnv)
+			if err != nil {
+				t.Fatalf("Parse(--auth_header %q) unexpected error: %v", tc.raw, err)
+			}
+			if cfg.AuthHeader != tc.want {
+				t.Errorf("AuthHeader = %q, want %q", cfg.AuthHeader, tc.want)
+			}
+		})
+	}
+
+	// Reject empty, padded, control/non-ASCII, and every RFC 9110 delimiter.
+	delimiters := `()<>@,;:\"/[]?={}`
+	invalidTokens := []string{
+		"",
+		"   ",
+		" X-Webauth-User",
+		"X-Webauth-User ",
+		" X-Webauth-User ",
+		"X-Auth User",
+		"X-Auth\tUser",
+		"X-Auth\nUser",
+		"X-Auth\x7fUser",
+		"X-Üser",
+	}
+	for i := 0; i < len(delimiters); i++ {
+		invalidTokens = append(invalidTokens, "X-Auth"+string(delimiters[i])+"User")
+	}
+	for _, hdr := range invalidTokens {
+		t.Run("invalid_token_"+hdr, func(t *testing.T) {
+			_, err := Parse([]string{"--db_path", validDB, "--auth_header", hdr}, noEnv)
+			if !errors.Is(err, errInvalidConfig) {
+				t.Fatalf("Parse(--auth_header %q) err = %v, want errInvalidConfig", hdr, err)
+			}
+		})
+	}
+
+	// Reject all forbidden standard non-identity HTTP headers (case-insensitive).
+	forbiddenCases := []string{
+		"Host", "host", "HOST",
+		"Cookie", "cookie",
+		"User-Agent", "user-agent",
+		"Accept", "ACCEPT",
+		"Content-Type", "content-type",
+		"Content-Length", "content-length",
+		"Transfer-Encoding", "transfer-encoding",
+		"Connection", "connection",
+		"Origin", "origin",
+		"Referer", "referer",
+		"Sec-Fetch-Site", "sec-fetch-site",
+		"X-Forwarded-For", "x-forwarded-for",
+		"Authorization", "authorization",
+	}
+	for _, hdr := range forbiddenCases {
+		t.Run("forbidden_"+hdr, func(t *testing.T) {
+			_, err := Parse([]string{"--db_path", validDB, "--auth_header", hdr}, noEnv)
+			if !errors.Is(err, errInvalidConfig) {
+				t.Fatalf("Parse(--auth_header %q) err = %v, want errInvalidConfig", hdr, err)
+			}
+		})
+	}
+}
+
+func TestDurationBounds(t *testing.T) {
+	validDB := filepath.Join(t.TempDir(), "dur.db")
+
+	validCases := []struct {
+		flag string
+		val  string
+		want time.Duration
+	}{
+		{flag: "--read_timeout", val: "100ms", want: 100 * time.Millisecond},
+		{flag: "--read_timeout", val: "1h", want: time.Hour},
+		{flag: "--write_timeout", val: "100ms", want: 100 * time.Millisecond},
+		{flag: "--write_timeout", val: "1h", want: time.Hour},
+		{flag: "--shutdown_timeout", val: "100ms", want: 100 * time.Millisecond},
+		{flag: "--shutdown_timeout", val: "1h", want: time.Hour},
+		{flag: "--fx_cache_ttl", val: "1s", want: time.Second},
+		{flag: "--fx_cache_ttl", val: "168h", want: 168 * time.Hour},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.flag+"_"+tc.val, func(t *testing.T) {
+			cfg, err := Parse([]string{"--db_path", validDB, tc.flag, tc.val}, noEnv)
+			if err != nil {
+				t.Fatalf("Parse(%s %s) unexpected error: %v", tc.flag, tc.val, err)
+			}
+			var got time.Duration
+			switch tc.flag {
+			case "--read_timeout":
+				got = cfg.ReadTimeout
+			case "--write_timeout":
+				got = cfg.WriteTimeout
+			case "--shutdown_timeout":
+				got = cfg.ShutdownTimeout
+			case "--fx_cache_ttl":
+				got = cfg.FXCacheTTL
+			}
+			if got != tc.want {
+				t.Errorf("%s = %v, want %v", tc.flag, got, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		flag string
+		val  string
+	}{
+		{flag: "--read_timeout", val: "99ms"},
+		{flag: "--read_timeout", val: "1h1ns"},
+		{flag: "--read_timeout", val: " 15s "},
+		{flag: "--read_timeout", val: ""},
+		{flag: "--write_timeout", val: "99ms"},
+		{flag: "--write_timeout", val: "1h1s"},
+		{flag: "--shutdown_timeout", val: "99ms"},
+		{flag: "--shutdown_timeout", val: "1h1s"},
+		{flag: "--fx_cache_ttl", val: "999ms"},
+		{flag: "--fx_cache_ttl", val: "168h1s"},
+		{flag: "--fx_cache_ttl", val: " 1h"},
+		{flag: "--fx_cache_ttl", val: ""},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.flag+"_"+tc.val, func(t *testing.T) {
+			_, err := Parse([]string{"--db_path", validDB, tc.flag, tc.val}, noEnv)
+			if !errors.Is(err, errInvalidConfig) {
+				t.Fatalf("Parse(%s %q) err = %v, want errInvalidConfig", tc.flag, tc.val, err)
+			}
+		})
+	}
 }
 
 func TestHelpFlag(t *testing.T) {
-	_, err := Parse([]string{"--help"}, func(string) string { return "" })
+	_, err := Parse([]string{"--help"}, noEnv)
 	if !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("Parse(--help) expected flag.ErrHelp, got %v", err)
 	}
@@ -229,22 +635,43 @@ func TestHelpFlag(t *testing.T) {
 	if len(usage) == 0 {
 		t.Fatal("Usage() returned empty string")
 	}
-	if !strings.Contains(usage, "Birthday allowance increment (default: 0.00)") {
-		t.Errorf("Usage() missing updated birthday increment text: %s", usage)
+
+	wantSubstrings := []string{
+		"(default: tcp, or tsnet with --tailscale_dir)",
+		"127.0.0.1:8080 for tcp, :80 for tsnet",
+		"URL of the exchange rate API",
+		"trusted proxy IPs or CIDRs",
+		"--trusted_proxy_tags",
+		"MONEYTRACKER_TRUSTED_PROXY_TAGS",
+		"ISO 4217",
+		"Birthday allowance increment (default: 0.00)",
+		"Name of the HTTP authentication header (default: X-Webauth-User)",
+		"Maximum number of notes that a query permits (default: 500)",
+		"Logging verbosity level from 0 to 2 (default: 0)",
 	}
-	if !strings.Contains(usage, "Name of the HTTP authentication header (default: X-Webauth-User)") {
-		t.Errorf("Usage() missing updated auth header text: %s", usage)
+	for _, want := range wantSubstrings {
+		if !strings.Contains(usage, want) {
+			t.Errorf("Usage() missing %q:\n%s", want, usage)
+		}
 	}
-	if !strings.Contains(usage, "Maximum number of notes that a query permits (default: 500)") {
-		t.Errorf("Usage() missing updated max note count text: %s", usage)
-	}
+
 	if strings.Contains(usage, "Birthday allowance increment amount") {
 		t.Errorf("Usage() still contains noun cluster amount: %s", usage)
+	}
+	if strings.Contains(usage, "Exchange rate API endpoint URL") {
+		t.Errorf("Usage() still contains old FX API phrasing: %s", usage)
+	}
+
+	// Ensure every defined flag in flagSpecs appears in Usage().
+	for _, spec := range flagSpecs {
+		if !strings.Contains(usage, "--"+spec.name+" "+spec.typeName) {
+			t.Errorf("Usage() missing flag --%s %s", spec.name, spec.typeName)
+		}
 	}
 }
 
 func TestMissingDBPathError(t *testing.T) {
-	_, err := Parse([]string{}, func(string) string { return "" })
+	_, err := Parse([]string{}, noEnv)
 	if !errors.Is(err, errMissingDBPath) {
 		t.Fatalf("Parse expected errMissingDBPath, got %v", err)
 	}
@@ -253,7 +680,7 @@ func TestMissingDBPathError(t *testing.T) {
 	}
 }
 
-func TestCanonicalizePathSymlinks(t *testing.T) {
+func TestCanonicalizePathSymlinksAndEdgeCases(t *testing.T) {
 	tempDir := t.TempDir()
 	realTempDir, err := filepath.EvalSymlinks(tempDir)
 	if err != nil {
@@ -280,19 +707,40 @@ func TestCanonicalizePathSymlinks(t *testing.T) {
 		t.Fatalf("Symlink failed: %v", err)
 	}
 
-	// Valid symlinks resolve to their canonical targets.
-	cfg, err := Parse([]string{"--db_path", dbLink, "--tailscale_dir", tsLink}, func(string) string { return "" })
-	if err != nil {
-		t.Fatalf("Parse with valid symlinks failed: %v", err)
+	// Reject a symlink on --db_path even when it points to a regular file.
+	_, err = Parse([]string{"--db_path", dbLink}, noEnv)
+	if !errors.Is(err, errInvalidConfig) || !strings.Contains(err.Error(), "the database path cannot use a symlink") {
+		t.Fatalf("expected symlink rejection error for db_path, got %v", err)
 	}
-	if cfg.DBPath != realDB {
-		t.Errorf("DBPath = %q, want %q", cfg.DBPath, realDB)
+
+	// Resolve a symlinked parent directory containing a regular database file.
+	realSubDB := filepath.Join(realTSDir, "existing.db")
+	if err := os.WriteFile(realSubDB, []byte{}, 0600); err != nil {
+		t.Fatalf("WriteFile realSubDB failed: %v", err)
+	}
+	dbUnderSymlinkParent := filepath.Join(tsLink, "existing.db")
+	cfg, err := Parse([]string{"--db_path", dbUnderSymlinkParent, "--tailscale_dir", tsLink}, noEnv)
+	if err != nil {
+		t.Fatalf("Parse with symlinked parent directory failed: %v", err)
+	}
+	if cfg.DBPath != realSubDB {
+		t.Errorf("DBPath = %q, want %q", cfg.DBPath, realSubDB)
 	}
 	if cfg.TailscaleDir != realTSDir {
 		t.Errorf("TailscaleDir = %q, want %q", cfg.TailscaleDir, realTSDir)
 	}
 
-	// canonicalizePath resolves the parent directory for a nonexistent database file under a symlink.
+	// Reject a symlinked database file inside a symlinked parent directory.
+	subDBLink := filepath.Join(realTSDir, "sub_link.db")
+	if err := os.Symlink(realSubDB, subDBLink); err != nil {
+		t.Fatalf("Symlink subDBLink failed: %v", err)
+	}
+	_, err = Parse([]string{"--db_path", filepath.Join(tsLink, "sub_link.db")}, noEnv)
+	if !errors.Is(err, errInvalidConfig) || !strings.Contains(err.Error(), "the database path cannot use a symlink") {
+		t.Fatalf("expected symlink rejection error for symlinked db under symlinked parent, got %v", err)
+	}
+
+	// Single-level nonexistent child under a symlinked parent resolves cleanly.
 	newUnderSymlink := filepath.Join(tsLink, "child.db")
 	resolvedParentPath, err := canonicalizePath(newUnderSymlink, false)
 	if err != nil {
@@ -303,14 +751,25 @@ func TestCanonicalizePathSymlinks(t *testing.T) {
 		t.Errorf("resolvedParentPath = %q, want %q", resolvedParentPath, wantParentResolved)
 	}
 
+	// Multi-level nonexistent child under a symlinked ancestor resolves cleanly.
+	multiLevelPath := filepath.Join(tsLink, "nested", "deeper", "app.db")
+	resolvedMulti, err := canonicalizePath(multiLevelPath, false)
+	if err != nil {
+		t.Fatalf("canonicalizePath multi-level under symlink failed: %v", err)
+	}
+	wantMulti := filepath.Join(realTSDir, "nested", "deeper", "app.db")
+	if resolvedMulti != wantMulti {
+		t.Errorf("resolvedMulti = %q, want %q", resolvedMulti, wantMulti)
+	}
+
 	// A dangling symlink for db_path fails immediately.
 	danglingDB := filepath.Join(realTempDir, "dangling.db")
 	if err := os.Symlink(filepath.Join(realTempDir, "missing.db"), danglingDB); err != nil {
 		t.Fatalf("Symlink dangling db failed: %v", err)
 	}
-	_, err = Parse([]string{"--db_path", danglingDB}, func(string) string { return "" })
-	if !errors.Is(err, errInvalidConfig) || !strings.Contains(err.Error(), "dangling symlink") {
-		t.Fatalf("expected dangling symlink error for db_path, got %v", err)
+	_, err = Parse([]string{"--db_path", danglingDB}, noEnv)
+	if !errors.Is(err, errInvalidConfig) || !strings.Contains(err.Error(), "the database path cannot use a symlink") {
+		t.Fatalf("expected symlink rejection error for dangling db_path, got %v", err)
 	}
 
 	// A dangling symlink for tailscale_dir fails immediately.
@@ -318,34 +777,101 @@ func TestCanonicalizePathSymlinks(t *testing.T) {
 	if err := os.Symlink(filepath.Join(realTempDir, "missing_ts"), danglingTS); err != nil {
 		t.Fatalf("Symlink dangling ts failed: %v", err)
 	}
-	_, err = Parse([]string{"--db_path", realDB, "--tailscale_dir", danglingTS}, func(string) string { return "" })
+	_, err = Parse([]string{"--db_path", realDB, "--tailscale_dir", danglingTS}, noEnv)
 	if !errors.Is(err, errInvalidConfig) || !strings.Contains(err.Error(), "dangling symlink") {
 		t.Fatalf("expected dangling symlink error for tailscale_dir, got %v", err)
 	}
+
+	// Multi-level dangling symlink ancestor fails immediately.
+	multiDangling := filepath.Join(danglingTS, "a", "b", "app.db")
+	_, err = Parse([]string{"--db_path", multiDangling}, noEnv)
+	if !errors.Is(err, errInvalidConfig) || !strings.Contains(err.Error(), "dangling symlink") {
+		t.Fatalf("expected dangling symlink error for multi-level ancestor, got %v", err)
+	}
+
+	// Non-directory ancestor (regular file used as parent directory) fails instead of succeeding.
+	fileAncestor := filepath.Join(realDB, "app.db")
+	_, err = Parse([]string{"--db_path", fileAncestor}, noEnv)
+	if !errors.Is(err, errInvalidConfig) {
+		t.Fatalf("expected errInvalidConfig for non-directory ancestor %q, got %v", fileAncestor, err)
+	}
+	deepFileAncestor := filepath.Join(realDB, "sub", "app.db")
+	_, err = Parse([]string{"--db_path", deepFileAncestor}, noEnv)
+	if !errors.Is(err, errInvalidConfig) {
+		t.Fatalf("expected errInvalidConfig for deep non-directory ancestor %q, got %v", deepFileAncestor, err)
+	}
+
+	// Symlink loop returns an error instead of being swallowed.
+	loopA := filepath.Join(realTempDir, "loop_a")
+	loopB := filepath.Join(realTempDir, "loop_b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatalf("Symlink loopA failed: %v", err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatalf("Symlink loopB failed: %v", err)
+	}
+	_, err = Parse([]string{"--db_path", loopA}, noEnv)
+	if !errors.Is(err, errInvalidConfig) {
+		t.Fatalf("expected errInvalidConfig for symlink loop, got %v", err)
+	}
+
+	// Non-regular file (FIFO) is rejected for both db_path and tailscale_dir.
+	fifoPath := filepath.Join(realTempDir, "test.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+		t.Fatalf("Mkfifo failed: %v", err)
+	}
+	_, err = Parse([]string{"--db_path", fifoPath}, noEnv)
+	if !errors.Is(err, errInvalidConfig) || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("expected regular file error for FIFO db_path, got %v", err)
+	}
+	_, err = Parse([]string{"--db_path", realDB, "--tailscale_dir", fifoPath}, noEnv)
+	if !errors.Is(err, errInvalidConfig) || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("expected directory error for FIFO tailscale_dir, got %v", err)
+	}
+
+	// Unreadable parent directory (EACCES) fails closed when running as non-root.
+	if os.Geteuid() != 0 {
+		noAccessDir := filepath.Join(realTempDir, "noaccess")
+		if err := os.Mkdir(noAccessDir, 0700); err != nil {
+			t.Fatalf("Mkdir noaccess failed: %v", err)
+		}
+		if err := os.Chmod(noAccessDir, 0000); err != nil {
+			t.Fatalf("Chmod 0000 failed: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(noAccessDir, 0700)
+		})
+		_, err = Parse([]string{"--db_path", filepath.Join(noAccessDir, "app.db")}, noEnv)
+		if !errors.Is(err, errInvalidConfig) {
+			t.Fatalf("expected errInvalidConfig for EACCES parent, got %v", err)
+		}
+	}
 }
 
-func TestTrustedProxiesIPv4MappedIPv6(t *testing.T) {
+func TestTrustedProxiesNormalizationAndRejection(t *testing.T) {
 	tempDir := t.TempDir()
 	dbFile := filepath.Join(tempDir, "proxies.db")
 
-	// Parse single IPv4-mapped IPv6 addresses and CIDR prefixes.
+	// Parse single IPv4-mapped IPv6 addresses, unmasked CIDRs, and >=96-bit IPv4-mapped CIDRs.
 	args := []string{
 		"--db_path", dbFile,
-		"--trusted_proxies", "::ffff:127.0.0.1,::ffff:10.0.0.0/104,::ffff:192.168.1.5/128,::ffff:0.0.0.0/64",
+		"--trusted_proxies", "::ffff:127.0.0.1,::ffff:10.0.0.5/104,::ffff:192.168.1.5/128,::ffff:0.0.0.0/96,10.0.0.5/8,2001:db8::1/32",
 	}
-	cfg, err := Parse(args, func(string) string { return "" })
+	cfg, err := Parse(args, noEnv)
 	if err != nil {
 		t.Fatalf("Parse unexpected error: %v", err)
 	}
-	if len(cfg.TrustedProxies) != 4 {
-		t.Fatalf("TrustedProxies length = %d, want 4", len(cfg.TrustedProxies))
+	if len(cfg.TrustedProxies) != 6 {
+		t.Fatalf("TrustedProxies length = %d, want 6", len(cfg.TrustedProxies))
 	}
 
 	wantPrefixes := []netip.Prefix{
 		netip.MustParsePrefix("127.0.0.1/32"),
 		netip.MustParsePrefix("10.0.0.0/8"),
 		netip.MustParsePrefix("192.168.1.5/32"),
-		netip.MustParsePrefix("::ffff:0.0.0.0/64"),
+		netip.MustParsePrefix("0.0.0.0/0"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("2001:db8::/32"),
 	}
 	for i, want := range wantPrefixes {
 		if cfg.TrustedProxies[i] != want {
@@ -366,18 +892,22 @@ func TestTrustedProxiesIPv4MappedIPv6(t *testing.T) {
 	if cfg.TrustedProxies[1].Contains(netip.MustParseAddr("11.0.0.1")) {
 		t.Errorf("%v unexpectedly contains 11.0.0.1", cfg.TrustedProxies[1])
 	}
-	if !cfg.TrustedProxies[2].Contains(netip.MustParseAddr("192.168.1.5")) {
-		t.Errorf("%v does not contain 192.168.1.5", cfg.TrustedProxies[2])
-	}
 
-	// Check that IPv4-mapped prefixes shorter than 96 bits do not underflow.
-	if !cfg.TrustedProxies[3].IsValid() {
-		t.Errorf("TrustedProxies[3] = %v is invalid", cfg.TrustedProxies[3])
+	// Reject IPv6 zone IDs, <96-bit IPv4-mapped IPv6 prefixes, and malformed CIDR masks.
+	invalidProxies := []string{
+		"fe80::1%eth0",
+		"fe80::1%eth0/64",
+		"::ffff:0.0.0.0/64",
+		"::ffff:0.0.0.0/95",
+		"::ffff:127.0.0.1/0",
+		"::ffff:10.0.0.0/129",
 	}
-
-	// Reject malformed CIDR masks on IPv4-mapped IPv6 strings.
-	if _, err := parsePrefixOrIP("::ffff:10.0.0.0/129"); err == nil {
-		t.Fatal("parsePrefixOrIP(::ffff:10.0.0.0/129) expected error, got nil")
+	for _, proxy := range invalidProxies {
+		t.Run("reject_"+proxy, func(t *testing.T) {
+			if _, err := Parse([]string{"--db_path", dbFile, "--trusted_proxies", proxy}, noEnv); !errors.Is(err, errInvalidConfig) {
+				t.Fatalf("Parse(--trusted_proxies %q) err = %v, want errInvalidConfig", proxy, err)
+			}
+		})
 	}
 }
 
@@ -465,10 +995,7 @@ func TestWhitespaceConfigRejectionFromEnvAndFlags(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			getenv := func(k string) string {
-				return tc.env[k]
-			}
-			_, err := Parse(tc.args, getenv)
+			_, err := Parse(tc.args, mapEnv(tc.env))
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("Parse(%v) err = %v, want %v", tc.args, err, tc.wantErr)
 			}
@@ -479,8 +1006,8 @@ func TestWhitespaceConfigRejectionFromEnvAndFlags(t *testing.T) {
 func TestSourceCurrenciesAndFXConfig(t *testing.T) {
 	validDB := filepath.Join(t.TempDir(), "fx.db")
 
-	// Defaults enable USD conversion with Frankfurter API and 1h TTL.
-	cfg, err := Parse([]string{"--db_path", validDB}, func(string) string { return "" })
+	// Defaults enable USD conversion with Frankfurter API and 1h TTL for ISO 4217 currency.
+	cfg, err := Parse([]string{"--db_path", validDB}, noEnv)
 	if err != nil {
 		t.Fatalf("Parse defaults error: %v", err)
 	}
@@ -494,13 +1021,46 @@ func TestSourceCurrenciesAndFXConfig(t *testing.T) {
 		t.Errorf("default FXCacheTTL = %v, want 1h", cfg.FXCacheTTL)
 	}
 
-	// Explicit empty flag disables source currencies.
-	cfgDisabled, err := Parse([]string{"--db_path", validDB, "--source_currencies", ""}, func(string) string { return "" })
+	// Explicit empty CLI flag disables source currencies.
+	cfgDisabled, err := Parse([]string{"--db_path", validDB, "--source_currencies", ""}, noEnv)
 	if err != nil {
 		t.Fatalf("Parse disabled source_currencies error: %v", err)
 	}
 	if cfgDisabled.SourceCurrencies != "" {
 		t.Errorf("disabled SourceCurrencies = %q, want empty", cfgDisabled.SourceCurrencies)
+	}
+
+	// Explicit empty MONEYTRACKER_SOURCE_CURRENCIES env var disables source currencies.
+	cfgEnvDisabled, err := Parse([]string{"--db_path", validDB}, mapEnv(map[string]string{
+		"MONEYTRACKER_SOURCE_CURRENCIES": "",
+	}))
+	if err != nil {
+		t.Fatalf("Parse env disabled source_currencies error: %v", err)
+	}
+	if cfgEnvDisabled.SourceCurrencies != "" {
+		t.Errorf("env disabled SourceCurrencies = %q, want empty", cfgEnvDisabled.SourceCurrencies)
+	}
+
+	// Non-ISO currency symbol succeeds with smart default (empty source currencies).
+	cfgSymbol, err := Parse([]string{"--db_path", validDB, "--currency", "$"}, noEnv)
+	if err != nil {
+		t.Fatalf("Parse --currency $ failed: %v", err)
+	}
+	if cfgSymbol.Currency != "$" {
+		t.Errorf("Currency = %q, want $", cfgSymbol.Currency)
+	}
+	if cfgSymbol.SourceCurrencies != "" {
+		t.Errorf("SourceCurrencies for $ = %q, want empty", cfgSymbol.SourceCurrencies)
+	}
+
+	// Non-ISO currency symbol fails when source_currencies is explicitly passed via CLI or env.
+	if _, err := Parse([]string{"--db_path", validDB, "--currency", "$", "--source_currencies", "USD"}, noEnv); !errors.Is(err, errInvalidConfig) {
+		t.Errorf("Parse(--currency $, --source_currencies USD) err = %v, want errInvalidConfig", err)
+	}
+	if _, err := Parse([]string{"--db_path", validDB, "--currency", "$"}, mapEnv(map[string]string{
+		"MONEYTRACKER_SOURCE_CURRENCIES": "USD",
+	})); !errors.Is(err, errInvalidConfig) {
+		t.Errorf("Parse(--currency $ with env USD) err = %v, want errInvalidConfig", err)
 	}
 
 	// Environment variables configure multiple source currencies and FX options.
@@ -510,7 +1070,7 @@ func TestSourceCurrenciesAndFXConfig(t *testing.T) {
 		"MONEYTRACKER_FX_API_URL":        "http://127.0.0.1:9000/latest",
 		"MONEYTRACKER_FX_CACHE_TTL":      "30m",
 	}
-	cfgEnv, err := Parse([]string{}, func(k string) string { return env[k] })
+	cfgEnv, err := Parse([]string{}, mapEnv(env))
 	if err != nil {
 		t.Fatalf("Parse env FX error: %v", err)
 	}
@@ -531,12 +1091,191 @@ func TestSourceCurrenciesAndFXConfig(t *testing.T) {
 		{"--db_path", validDB, "--source_currencies", "USD,USD"},
 		{"--db_path", validDB, "--fx_api_url", "ftp://example.com/rates"},
 		{"--db_path", validDB, "--fx_api_url", "not-a-url"},
+		{"--db_path", validDB, "--fx_api_url", "http://:8080/latest"},
+		{"--db_path", validDB, "--fx_api_url", "https:///v1/latest"},
+		{"--db_path", validDB, "--fx_api_url", "https://user:pass@example.com/v1"},
+		{"--db_path", validDB, "--fx_api_url", "https://user@example.com/v1"},
+		{"--db_path", validDB, "--fx_api_url", "https://example.com/v1#frag"},
+		{"--db_path", validDB, "--fx_api_url", "https://example.com/v1#"},
+		{"--db_path", validDB, "--fx_api_url", "https://example.com/v1?base=USD"},
+		{"--db_path", validDB, "--fx_api_url", "https://example.com/v1?"},
+		{"--db_path", validDB, "--fx_api_url", "http:opaque/path"},
+		{"--db_path", validDB, "--fx_api_url", " https://example.com/v1"},
+		{"--db_path", validDB, "--fx_api_url", "https://example.com/v1 "},
 		{"--db_path", validDB, "--fx_cache_ttl", "0s"},
 		{"--db_path", validDB, "--fx_cache_ttl", "-5m"},
 	}
 	for _, args := range invalidCases {
-		if _, err := Parse(args, func(string) string { return "" }); !errors.Is(err, errInvalidConfig) {
+		if _, err := Parse(args, noEnv); !errors.Is(err, errInvalidConfig) {
 			t.Errorf("Parse(%v) err = %v, want errInvalidConfig", args, err)
 		}
+	}
+}
+
+func TestTrustedProxyTagsValidation(t *testing.T) {
+	tempDir := t.TempDir()
+	validDB := filepath.Join(tempDir, "tags.db")
+	tsDir := filepath.Join(tempDir, "tsstate")
+	if err := os.Mkdir(tsDir, 0750); err != nil {
+		t.Fatalf("Mkdir failed: %v", err)
+	}
+
+	maxValidName := "tag:" + strings.Repeat("a", 63)
+
+	// Valid configurations in tsnet mode (CLI flags, env var, normalization, deduplication, and empty CLI override).
+	validCases := []struct {
+		name     string
+		args     []string
+		env      map[string]string
+		wantTags []string
+	}{
+		{
+			name:     "single tag via CLI in explicit tsnet mode",
+			args:     []string{"--db_path", validDB, "--listen_mode", "tsnet", "--tailscale_dir", tsDir, "--trusted_proxy_tags", "tag:proxy"},
+			wantTags: []string{"tag:proxy"},
+		},
+		{
+			name:     "multiple tags via CLI in implicit tsnet mode",
+			args:     []string{"--db_path", validDB, "--tailscale_dir", tsDir, "--trusted_proxy_tags", "tag:proxy,tag:edge-01,tag:a"},
+			wantTags: []string{"tag:proxy", "tag:edge-01", "tag:a"},
+		},
+		{
+			name:     "63 character tag name boundary",
+			args:     []string{"--db_path", validDB, "--tailscale_dir", tsDir, "--trusted_proxy_tags", maxValidName},
+			wantTags: []string{maxValidName},
+		},
+		{
+			name:     "uppercase normalization whitespace trimming and order-preserving deduplication",
+			args:     []string{"--db_path", validDB, "--tailscale_dir", tsDir, "--trusted_proxy_tags", " TAG:Proxy , tag:edge-1 , tag:PROXY , TAG:Edge-1 , tag:web "},
+			wantTags: []string{"tag:proxy", "tag:edge-1", "tag:web"},
+		},
+		{
+			name: "tags from environment variable in tsnet mode",
+			args: []string{"--db_path", validDB, "--tailscale_dir", tsDir},
+			env: map[string]string{
+				"MONEYTRACKER_TRUSTED_PROXY_TAGS": "TAG:Reverse-Proxy, tag:edge",
+			},
+			wantTags: []string{"tag:reverse-proxy", "tag:edge"},
+		},
+		{
+			name: "CLI flag overrides environment variable",
+			args: []string{"--db_path", validDB, "--tailscale_dir", tsDir, "--trusted_proxy_tags", "tag:cli-only"},
+			env: map[string]string{
+				"MONEYTRACKER_TRUSTED_PROXY_TAGS": "tag:env-only",
+			},
+			wantTags: []string{"tag:cli-only"},
+		},
+		{
+			name: "explicit empty CLI flag overrides environment variable in tsnet mode",
+			args: []string{"--db_path", validDB, "--tailscale_dir", tsDir, "--trusted_proxy_tags", ""},
+			env: map[string]string{
+				"MONEYTRACKER_TRUSTED_PROXY_TAGS": "tag:env-only",
+			},
+			wantTags: nil,
+		},
+		{
+			name: "explicit empty CLI flag overrides environment variable in tcp mode",
+			args: []string{"--db_path", validDB, "--trusted_proxy_tags", ""},
+			env: map[string]string{
+				"MONEYTRACKER_TRUSTED_PROXY_TAGS": "tag:env-only",
+			},
+			wantTags: nil,
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			cfg, err := Parse(tc.args, mapEnv(tc.env))
+			if err != nil {
+				t.Fatalf("Parse(%v) unexpected error: %v", tc.args, err)
+			}
+			if !slices.Equal(cfg.TrustedProxyTags, tc.wantTags) {
+				t.Errorf("TrustedProxyTags = %v, want %v", cfg.TrustedProxyTags, tc.wantTags)
+			}
+		})
+	}
+
+	// Reject trusted_proxy_tags in tcp mode (default tcp and explicit --listen_mode tcp).
+	tcpModeCases := []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{
+			name: "default tcp mode via CLI",
+			args: []string{"--db_path", validDB, "--trusted_proxy_tags", "tag:proxy"},
+		},
+		{
+			name: "explicit tcp mode via CLI",
+			args: []string{"--db_path", validDB, "--listen_mode", "tcp", "--trusted_proxy_tags", "tag:proxy"},
+		},
+		{
+			name: "explicit tcp mode even with tailscale_dir set",
+			args: []string{"--db_path", validDB, "--listen_mode", "tcp", "--tailscale_dir", tsDir, "--trusted_proxy_tags", "tag:proxy"},
+		},
+		{
+			name: "default tcp mode via env",
+			args: []string{"--db_path", validDB},
+			env:  map[string]string{"MONEYTRACKER_TRUSTED_PROXY_TAGS": "tag:proxy"},
+		},
+	}
+
+	for _, tc := range tcpModeCases {
+		t.Run("tcp_reject_"+tc.name, func(t *testing.T) {
+			_, err := Parse(tc.args, mapEnv(tc.env))
+			if !errors.Is(err, errInvalidConfig) {
+				t.Fatalf("Parse(%v) err = %v, want errInvalidConfig", tc.args, err)
+			}
+			if !strings.Contains(err.Error(), "--trusted_proxy_tags requires --listen_mode tsnet") {
+				t.Errorf("error %q does not explain tsnet mode requirement", err.Error())
+			}
+		})
+	}
+
+	// Reject malformed tags in tsnet mode.
+	invalidTagCases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "spaces only", raw: "   "},
+		{name: "comma only", raw: ","},
+		{name: "spaces and comma", raw: " , "},
+		{name: "trailing comma", raw: "tag:proxy,"},
+		{name: "leading comma", raw: ",tag:proxy"},
+		{name: "double comma", raw: "tag:a,,tag:b"},
+		{name: "missing tag prefix", raw: "proxy"},
+		{name: "wrong prefix", raw: "group:proxy"},
+		{name: "empty tag name", raw: "tag:"},
+		{name: "uppercase empty tag name", raw: "TAG:"},
+		{name: "digit start", raw: "tag:1proxy"},
+		{name: "leading hyphen", raw: "tag:-proxy"},
+		{name: "trailing hyphen", raw: "tag:proxy-"},
+		{name: "single hyphen", raw: "tag:-"},
+		{name: "underscore character", raw: "tag:bad_tag"},
+		{name: "slash character", raw: "tag:bad/tag"},
+		{name: "space inside tag", raw: "tag:bad tag"},
+		{name: "wildcard character", raw: "tag:bad*tag"},
+		{name: "dot character", raw: "tag:bad.tag"},
+		{name: "colon inside name", raw: "tag:bad:tag"},
+		{name: "non-ascii character", raw: "tag:pröxy"},
+		{name: "unicode kelvin sign", raw: "tag:\u212aproxy"},
+		{name: "exceeds 63 chars", raw: "tag:" + strings.Repeat("a", 64)},
+		{name: "invalid second entry", raw: "tag:proxy,tag:bad_tag"},
+	}
+
+	for _, tc := range invalidTagCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			args := []string{"--db_path", validDB, "--tailscale_dir", tsDir, "--trusted_proxy_tags", tc.raw}
+			_, err := Parse(args, noEnv)
+			if !errors.Is(err, errInvalidConfig) {
+				t.Fatalf("Parse(--trusted_proxy_tags %q) err = %v, want errInvalidConfig", tc.raw, err)
+			}
+		})
+	}
+
+	// Verify pure helper behavior on empty input.
+	emptyTags, err := parseTrustedProxyTags("")
+	if err != nil || len(emptyTags) != 0 {
+		t.Fatalf("parseTrustedProxyTags(\"\") = (%v, %v), want (nil, nil)", emptyTags, err)
 	}
 }

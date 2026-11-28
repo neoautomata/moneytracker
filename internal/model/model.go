@@ -24,6 +24,16 @@ var (
 	ErrAdminAlreadyExists = errors.New("an administrator already exists")
 )
 
+// MaxSourceCurrencies limits the number of configured source currency codes.
+const MaxSourceCurrencies = 20
+
+const (
+	maxSettingTextLen = 128
+	maxCurrencyLen    = 16
+	minAllowanceYear  = 1970
+	maxAllowanceYear  = 9999
+)
+
 // User represents an authenticated user.
 type User struct {
 	ID       int64
@@ -32,12 +42,14 @@ type User struct {
 }
 
 // Kid represents a child account.
+// AllowanceDay stores the monthly payday from 1 to 31, or 0 to use the day of LastAllowance.
 type Kid struct {
 	ID               int64
 	Name             string
 	Balance          int64
 	Allowance        int64
 	LastAllowance    time.Time
+	AllowanceDay     int
 	BirthdayMonth    int
 	BirthdayDay      int
 	LastBirthdayYear int
@@ -61,7 +73,7 @@ type Note struct {
 	Author  string
 }
 
-// Settings stores system configuration values.
+// Settings stores system settings.
 type Settings struct {
 	PageTitle                  string
 	Currency                   string
@@ -73,7 +85,7 @@ type Settings struct {
 	BirthdayAllowanceIncrement int64
 }
 
-// ValidateCurrencyCode checks that code is a 3-letter uppercase ASCII ISO 4217 currency code.
+// ValidateCurrencyCode checks that code is a 3-letter uppercase ISO 4217 code in ASCII.
 func ValidateCurrencyCode(code string) error {
 	if len(code) != 3 {
 		return fmt.Errorf("%w: currency code %q must use 3 uppercase letters", errInvalidSettings, code)
@@ -93,13 +105,16 @@ func ParseSourceCurrencies(raw string) ([]string, error) {
 		return nil, nil
 	}
 	if strings.TrimSpace(raw) == "" {
-		return nil, fmt.Errorf("%w: the source currencies value must not be blank", errInvalidSettings)
+		return nil, fmt.Errorf("%w: the source currencies value must not be empty", errInvalidSettings)
 	}
 	if hasControlOrNul(raw) {
 		return nil, fmt.Errorf("%w: the source currencies value contains control characters", errInvalidSettings)
 	}
 
 	parts := strings.Split(raw, ",")
+	if len(parts) > MaxSourceCurrencies {
+		return nil, fmt.Errorf("%w: the source currencies list exceeds %d items", errInvalidSettings, MaxSourceCurrencies)
+	}
 	seen := make(map[string]struct{}, len(parts))
 	result := make([]string, 0, len(parts))
 	for _, part := range parts {
@@ -182,14 +197,29 @@ func ValidateKid(k Kid) error {
 	if k.Allowance < 0 {
 		return fmt.Errorf("%w: the allowance must not be negative", ErrInvalidKid)
 	}
+	if k.AllowanceDay < 0 || k.AllowanceDay > 31 {
+		return fmt.Errorf("%w: the allowance day must be between 0 and 31", ErrInvalidKid)
+	}
 	if err := ValidateBirthday(k.BirthdayMonth, k.BirthdayDay); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidKid, err)
 	}
 	return nil
 }
 
+// ValidateLastAllowance checks that t is non-zero and falls within the supported year range.
+func ValidateLastAllowance(t time.Time) error {
+	if t.IsZero() {
+		return fmt.Errorf("%w: the child account requires a last allowance date", ErrInvalidKid)
+	}
+	year := t.Year()
+	if year < minAllowanceYear || year > maxAllowanceYear {
+		return fmt.Errorf("%w: the last allowance year must be between %d and %d", ErrInvalidKid, minAllowanceYear, maxAllowanceYear)
+	}
+	return nil
+}
+
 // ValidateBirthday checks birthday month and day values.
-// Both values at zero denote an unset birthday.
+// Both values at zero indicate an unset birthday.
 func ValidateBirthday(month, day int) error {
 	if month == 0 && day == 0 {
 		return nil
@@ -220,12 +250,12 @@ func ValidateBirthday(month, day int) error {
 	return nil
 }
 
-// ValidateSettings checks system configuration properties.
+// ValidateSettings checks system settings.
 func ValidateSettings(s Settings) error {
-	if err := validateSettingString(s.PageTitle, "page title"); err != nil {
+	if err := validateSettingString(s.PageTitle, "page title", maxSettingTextLen); err != nil {
 		return err
 	}
-	if err := validateSettingString(s.Currency, "currency"); err != nil {
+	if err := validateSettingString(s.Currency, "currency", maxCurrencyLen); err != nil {
 		return err
 	}
 	if s.SourceCurrencies != "" {
@@ -239,17 +269,17 @@ func ValidateSettings(s Settings) error {
 			return fmt.Errorf("%w: the stored currency must use 3 uppercase letters when source currencies exist", errInvalidSettings)
 		}
 	}
-	if err := validateSettingString(s.AllowanceAuthor, "allowance author"); err != nil {
+	if err := validateSettingString(s.AllowanceAuthor, "allowance author", maxSettingTextLen); err != nil {
 		return err
 	}
-	if err := validateSettingString(s.Timezone, "timezone"); err != nil {
+	if err := validateSettingString(s.Timezone, "timezone", maxSettingTextLen); err != nil {
 		return err
 	}
 	if _, err := time.LoadLocation(s.Timezone); err != nil {
 		return fmt.Errorf("%w: the timezone is unknown", errInvalidSettings)
 	}
 	if s.DefaultNoteCount < 1 {
-		return fmt.Errorf("%w: the default note count must be positive", errInvalidSettings)
+		return fmt.Errorf("%w: the default note count must be at least 1", errInvalidSettings)
 	}
 	if s.MaxNoteCount < s.DefaultNoteCount {
 		return fmt.Errorf("%w: the maximum note count must be at least the default note count", errInvalidSettings)
@@ -263,10 +293,13 @@ func ValidateSettings(s Settings) error {
 	return nil
 }
 
-// validateSettingString checks non-empty, whitespace, and control-character rules for a string setting.
-func validateSettingString(value, field string) error {
+// validateSettingString checks non-empty, length, whitespace, and control-character rules for a string setting.
+func validateSettingString(value, field string, maxLen int) error {
 	if strings.TrimSpace(value) == "" {
 		return fmt.Errorf("%w: the %s must not be empty", errInvalidSettings, field)
+	}
+	if len(value) > maxLen {
+		return fmt.Errorf("%w: the %s exceeds %d bytes", errInvalidSettings, field, maxLen)
 	}
 	if value != strings.TrimSpace(value) {
 		return fmt.Errorf("%w: the %s contains leading or trailing spaces", errInvalidSettings, field)
@@ -298,22 +331,74 @@ func hasControlOrNul(s string) bool {
 }
 
 // StartOfDay returns the earliest instant on the given calendar date in loc.
-// When midnight does not exist during a DST transition, StartOfDay advances in 15-minute steps.
+// It resolves both missing midnights and ambiguous midnights during DST transitions.
 func StartOfDay(year int, month time.Month, day int, loc *time.Location) time.Time {
 	if loc == nil {
 		loc = time.UTC
 	}
-	t := time.Date(year, month, day, 0, 0, 0, 0, loc)
-	if t.Year() == year && t.Month() == month && t.Day() == day {
-		return t
+	isSameDate := func(ts time.Time) bool {
+		y, m, d := ts.Date()
+		return y == year && m == month && d == day
 	}
-	for i := 0; i < 96; i++ {
-		t = t.Add(15 * time.Minute)
-		if t.Year() == year && t.Month() == month && t.Day() == day {
-			return t
+
+	cur := time.Date(year, month, day, 0, 0, 0, 0, loc)
+	if !isSameDate(cur) {
+		found := false
+		for i := 1; i <= 96; i++ {
+			cand := cur.Add(time.Duration(i) * 15 * time.Minute)
+			if isSameDate(cand) {
+				cur = cand
+				found = true
+				break
+			}
+		}
+		if !found {
+			return cur
 		}
 	}
-	return time.Date(year, month, day, 0, 0, 0, 0, loc)
+
+	// Return immediately when cur is already the exact start of the day away from any zone boundary.
+	const lookbackWindow = 3 * time.Hour
+	zoneStart, _ := cur.ZoneBounds()
+	if !isSameDate(cur.Add(-time.Second)) && (zoneStart.IsZero() || cur.Sub(zoneStart) > lookbackWindow) {
+		return cur
+	}
+
+	// Step backward in 15-minute increments to catch ambiguous fall-back midnights.
+	earliest := cur
+	for i := 1; i <= 12; i++ {
+		cand := cur.Add(-time.Duration(i) * 15 * time.Minute)
+		if isSameDate(cand) {
+			earliest = cand
+		}
+	}
+	// Check the instant immediately before a recent zone transition for narrow cross-midnight fall-backs.
+	if !zoneStart.IsZero() && cur.Sub(zoneStart) <= lookbackWindow {
+		beforeZone := zoneStart.Add(-time.Second)
+		if beforeZone.Before(earliest) && isSameDate(beforeZone) {
+			earliest = beforeZone
+		}
+	}
+
+	// Refine the 15-minute window before earliest to the exact earliest second on the date.
+	lo := earliest.Add(-15 * time.Minute)
+	hi := earliest
+	for hi.Sub(lo) > time.Second {
+		half := int64(hi.Sub(lo)/time.Second) / 2
+		if half <= 0 {
+			break
+		}
+		mid := lo.Add(time.Duration(half) * time.Second)
+		if isSameDate(mid) {
+			hi = mid
+		} else {
+			lo = mid
+		}
+	}
+	if isSameDate(lo) {
+		return lo
+	}
+	return hi
 }
 
 // ParseCalendarDate parses a YYYY-MM-DD date string and returns the start of that day in loc.

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -19,12 +20,72 @@ import (
 	"github.com/neoautomata/moneytracker/internal/money"
 )
 
+const (
+	defaultTCPListenAddr   = "127.0.0.1:8080"
+	defaultTSNetListenAddr = ":80"
+	minHTTPTimeout         = 100 * time.Millisecond
+	maxHTTPTimeout         = time.Hour
+	minFXCacheTTL          = time.Second
+	maxFXCacheTTL          = 168 * time.Hour
+)
+
 var (
 	// errMissingDBPath indicates an empty database path.
 	errMissingDBPath = errors.New("specify a database path")
 	// errInvalidConfig indicates an invalid configuration value.
 	errInvalidConfig = errors.New("the configuration value is invalid")
 )
+
+type flagSpec struct {
+	name     string
+	typeName string
+	usage    string
+	note     string
+}
+
+var flagSpecs = []flagSpec{
+	{name: "db_path", typeName: "string", usage: "Path to the SQLite database file", note: "(required)"},
+	{name: "listen_mode", typeName: "string", usage: "Listen mode: tcp or tsnet", note: "(default: tcp, or tsnet with --tailscale_dir)"},
+	{name: "listen_addr", typeName: "string", usage: "Listen address", note: "(default: 127.0.0.1:8080 for tcp, :80 for tsnet)"},
+	{name: "tailscale_dir", typeName: "string", usage: "Path to the Tailscale state directory"},
+	{name: "tailscale_hostname", typeName: "string", usage: "Tailscale hostname", note: "(default: mt)"},
+	{name: "auth_header", typeName: "string", usage: "Name of the HTTP authentication header", note: "(default: X-Webauth-User)"},
+	{name: "trusted_proxies", typeName: "string", usage: "Comma-separated list of trusted proxy IPs or CIDRs"},
+	{name: "trusted_proxy_tags", typeName: "string", usage: "Comma-separated Tailscale tags for trusted proxies", note: "(tsnet mode only, env: MONEYTRACKER_TRUSTED_PROXY_TAGS)"},
+	{name: "timezone", typeName: "string", usage: "Timezone for display and scheduling", note: "(default: Europe/Zurich)"},
+	{name: "currency", typeName: "string", usage: "Currency label. Use a 3-letter uppercase code (ISO 4217) with source currencies", note: "(default: CHF)"},
+	{name: "source_currencies", typeName: "string", usage: "Comma-separated list of source currency codes for conversion", note: "(default: USD for ISO 4217 currency)"},
+	{name: "fx_api_url", typeName: "string", usage: "URL of the exchange rate API", note: "(default: https://api.frankfurter.dev/v1/latest)"},
+	{name: "fx_cache_ttl", typeName: "duration", usage: "Cache duration for exchange rates", note: "(default: 1h)"},
+	{name: "page_title", typeName: "string", usage: "Title for the web page", note: "(default: Money Tracker)"},
+	{name: "default_note_count", typeName: "int", usage: "Default number of notes to display", note: "(default: 20)"},
+	{name: "max_note_count", typeName: "int", usage: "Maximum number of notes that a query permits", note: "(default: 500)"},
+	{name: "allowance_author", typeName: "string", usage: "Author name for automated allowance notes", note: "(default: system)"},
+	{name: "birthday_increment", typeName: "string", usage: "Birthday allowance increment", note: "(default: 0.00)"},
+	{name: "add_user", typeName: "string", usage: "Optional username to add on start"},
+	{name: "add_admin", typeName: "string", usage: "Optional administrator username to add or promote on start"},
+	{name: "read_timeout", typeName: "duration", usage: "HTTP read timeout", note: "(default: 15s)"},
+	{name: "write_timeout", typeName: "duration", usage: "HTTP write timeout", note: "(default: 15s)"},
+	{name: "shutdown_timeout", typeName: "duration", usage: "Timeout duration for a graceful stop", note: "(default: 10s)"},
+	{name: "v", typeName: "int", usage: "Logging verbosity level from 0 to 2", note: "(default: 0)"},
+}
+
+// forbiddenAuthHeaders blocks standard HTTP headers that must not supply proxy identity.
+var forbiddenAuthHeaders = map[string]struct{}{
+	"Host":              {},
+	"Cookie":            {},
+	"User-Agent":        {},
+	"Accept":            {},
+	"Content-Type":      {},
+	"Content-Length":    {},
+	"Transfer-Encoding": {},
+	"Connection":        {},
+	"Origin":            {},
+	"Referer":           {},
+	"Sec-Fetch-Site":    {},
+	"X-Forwarded-For":   {},
+	"Authorization":     {},
+}
 
 // Config holds runtime configuration options.
 type Config struct {
@@ -35,6 +96,7 @@ type Config struct {
 	TailscaleHostname          string
 	AuthHeader                 string
 	TrustedProxies             []netip.Prefix
+	TrustedProxyTags           []string
 	Timezone                   string
 	Currency                   string
 	SourceCurrencies           string
@@ -68,40 +130,25 @@ func (c Config) DefaultSettings() model.Settings {
 }
 
 // Parse reads and checks configuration from CLI flags and environment variables.
-func Parse(args []string, getenv func(string) string) (Config, error) {
-	if getenv == nil {
-		getenv = os.Getenv
+// When lookupEnv is nil, Parse treats all environment variables as unset.
+func Parse(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
+	if lookupEnv == nil {
+		lookupEnv = func(string) (string, bool) { return "", false }
 	}
 
 	fs := flag.NewFlagSet("moneytracker", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
-	flagDBPath := fs.String("db_path", "", "Path to the SQLite database file")
-	flagListenMode := fs.String("listen_mode", "", "Listen mode: tcp or tsnet")
-	flagListenAddr := fs.String("listen_addr", "", "Listen address")
-	flagTailscaleDir := fs.String("tailscale_dir", "", "Path to the Tailscale state directory")
-	flagTailscaleHost := fs.String("tailscale_hostname", "", "Tailscale hostname")
-	flagAuthHeader := fs.String("auth_header", "", "Name of the HTTP authentication header")
-	flagTrustedProxies := fs.String("trusted_proxies", "", "Comma-separated list of trusted proxy CIDRs")
-	flagTimezone := fs.String("timezone", "", "Timezone for initial settings")
-	flagCurrency := fs.String("currency", "", "Currency display symbol")
-	flagSourceCurrencies := fs.String("source_currencies", "", "Comma-separated list of source currency codes for conversion")
-	flagFXAPIURL := fs.String("fx_api_url", "", "Exchange rate API endpoint URL")
-	flagFXCacheTTL := fs.String("fx_cache_ttl", "", "Cache duration for exchange rates")
-	flagPageTitle := fs.String("page_title", "", "Title for the web page")
-	flagDefNotes := fs.String("default_note_count", "", "Default number of notes to display")
-	flagMaxNotes := fs.String("max_note_count", "", "Maximum number of notes that a query permits")
-	flagAuthor := fs.String("allowance_author", "", "Author name for automated allowance notes")
-	flagBdayInc := fs.String("birthday_increment", "", "Birthday allowance increment")
-	flagAddUser := fs.String("add_user", "", "Optional username to add on start")
-	flagAddAdmin := fs.String("add_admin", "", "Optional administrator username to add or promote on start")
-	flagReadTimeout := fs.String("read_timeout", "", "HTTP read timeout")
-	flagWriteTimeout := fs.String("write_timeout", "", "HTTP write timeout")
-	flagShutdownTimeout := fs.String("shutdown_timeout", "", "Timeout duration for a graceful stop")
-	flagVerbose := fs.String("v", "", "Logging verbosity level from 0 to 2")
+	flagPtrs := make(map[string]*string, len(flagSpecs))
+	for _, spec := range flagSpecs {
+		flagPtrs[spec.name] = fs.String(spec.name, "", spec.usage)
+	}
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
+	}
+	if fs.NArg() > 0 {
+		return Config{}, fmt.Errorf("%w: unexpected positional arguments: %q", errInvalidConfig, fs.Args())
 	}
 
 	flagSet := make(map[string]bool)
@@ -109,9 +156,19 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 		flagSet[f.Name] = true
 	})
 
+	resolve := func(flagName, envKey, defaultVal string) string {
+		if flagSet[flagName] {
+			return *flagPtrs[flagName]
+		}
+		if envVal, ok := lookupEnv(envKey); ok {
+			return envVal
+		}
+		return defaultVal
+	}
+
 	cfg := Config{}
 
-	dbVal := resolveVal(*flagDBPath, getenv("MONEYTRACKER_DB_PATH"), "")
+	dbVal := resolve("db_path", "MONEYTRACKER_DB_PATH", "")
 	if strings.TrimSpace(dbVal) == "" {
 		return Config{}, errMissingDBPath
 	}
@@ -121,10 +178,10 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	cfg.DBPath = canonicalDB
 
-	tsDirVal := resolveVal(*flagTailscaleDir, getenv("MONEYTRACKER_TAILSCALE_DIR"), "")
+	tsDirVal := resolve("tailscale_dir", "MONEYTRACKER_TAILSCALE_DIR", "")
 	if tsDirVal != "" {
 		if strings.TrimSpace(tsDirVal) == "" {
-			return Config{}, fmt.Errorf("%w: tailscale_dir must not be blank", errInvalidConfig)
+			return Config{}, fmt.Errorf("%w: tailscale_dir must not contain only spaces", errInvalidConfig)
 		}
 		canonicalTS, err := canonicalizePath(tsDirVal, true)
 		if err != nil {
@@ -137,7 +194,7 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	if cfg.TailscaleDir != "" {
 		defaultMode = "tsnet"
 	}
-	modeVal := resolveVal(*flagListenMode, getenv("MONEYTRACKER_LISTEN_MODE"), defaultMode)
+	modeVal := resolve("listen_mode", "MONEYTRACKER_LISTEN_MODE", defaultMode)
 	modeVal = strings.ToLower(strings.TrimSpace(modeVal))
 	if modeVal != "tcp" && modeVal != "tsnet" {
 		return Config{}, fmt.Errorf("%w: listen_mode must be tcp or tsnet", errInvalidConfig)
@@ -147,28 +204,39 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	cfg.ListenMode = modeVal
 
-	defaultAddr := ":8080"
+	defaultAddr := defaultTCPListenAddr
 	if cfg.ListenMode == "tsnet" {
-		defaultAddr = ":80"
+		defaultAddr = defaultTSNetListenAddr
 	}
-	cfg.ListenAddr = resolveVal(*flagListenAddr, getenv("MONEYTRACKER_LISTEN_ADDR"), defaultAddr)
+	listenAddrVal := resolve("listen_addr", "MONEYTRACKER_LISTEN_ADDR", defaultAddr)
+	if err := validateListenAddr(listenAddrVal); err != nil {
+		return Config{}, fmt.Errorf("%w: listen_addr: %v", errInvalidConfig, err)
+	}
+	cfg.ListenAddr = listenAddrVal
 
-	cfg.TailscaleHostname = resolveVal(*flagTailscaleHost, getenv("MONEYTRACKER_TAILSCALE_HOSTNAME"), "mt")
+	tsHostVal := resolve("tailscale_hostname", "MONEYTRACKER_TAILSCALE_HOSTNAME", "mt")
+	if err := validateTailscaleHostname(tsHostVal); err != nil {
+		return Config{}, fmt.Errorf("%w: tailscale_hostname: %v", errInvalidConfig, err)
+	}
+	cfg.TailscaleHostname = tsHostVal
 
-	authHdr := resolveVal(*flagAuthHeader, getenv("MONEYTRACKER_AUTH_HEADER"), "X-Webauth-User")
-	authHdr = strings.TrimSpace(authHdr)
-	if authHdr == "" || !isValidHeaderToken(authHdr) {
+	authHdr := resolve("auth_header", "MONEYTRACKER_AUTH_HEADER", "X-Webauth-User")
+	if !isValidHeaderToken(authHdr) {
 		return Config{}, fmt.Errorf("%w: auth_header must be a valid HTTP header token", errInvalidConfig)
 	}
-	cfg.AuthHeader = http.CanonicalHeaderKey(authHdr)
+	canonicalAuthHdr := http.CanonicalHeaderKey(authHdr)
+	if _, forbidden := forbiddenAuthHeaders[canonicalAuthHdr]; forbidden {
+		return Config{}, fmt.Errorf("%w: auth_header must not use standard header %q", errInvalidConfig, canonicalAuthHdr)
+	}
+	cfg.AuthHeader = canonicalAuthHdr
 
-	proxiesVal := resolveVal(*flagTrustedProxies, getenv("MONEYTRACKER_TRUSTED_PROXIES"), "")
+	proxiesVal := resolve("trusted_proxies", "MONEYTRACKER_TRUSTED_PROXIES", "")
 	if proxiesVal != "" {
 		if strings.TrimSpace(proxiesVal) == "" {
-			return Config{}, fmt.Errorf("%w: trusted_proxies must not be blank", errInvalidConfig)
+			return Config{}, fmt.Errorf("%w: trusted_proxies must not contain only spaces", errInvalidConfig)
 		}
 		parts := strings.Split(proxiesVal, ",")
-		var prefixes []netip.Prefix
+		prefixes := make([]netip.Prefix, 0, len(parts))
 		for _, part := range parts {
 			part = strings.TrimSpace(part)
 			if part == "" {
@@ -180,25 +248,34 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 			}
 			prefixes = append(prefixes, prefix)
 		}
-		if len(prefixes) == 0 {
-			return Config{}, fmt.Errorf("%w: trusted_proxies must contain at least one item", errInvalidConfig)
-		}
 		cfg.TrustedProxies = prefixes
 	}
 
-	cfg.Timezone = resolveVal(*flagTimezone, getenv("MONEYTRACKER_TIMEZONE"), "Europe/Zurich")
+	proxyTagsVal := resolve("trusted_proxy_tags", "MONEYTRACKER_TRUSTED_PROXY_TAGS", "")
+	if proxyTagsVal != "" {
+		tags, err := parseTrustedProxyTags(proxyTagsVal)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: trusted_proxy_tags: %v", errInvalidConfig, err)
+		}
+		if len(tags) > 0 && cfg.ListenMode != "tsnet" {
+			return Config{}, fmt.Errorf("%w: --trusted_proxy_tags requires --listen_mode tsnet", errInvalidConfig)
+		}
+		cfg.TrustedProxyTags = tags
+	}
+
+	cfg.Timezone = resolve("timezone", "MONEYTRACKER_TIMEZONE", "Europe/Zurich")
 	if _, err := time.LoadLocation(cfg.Timezone); err != nil {
 		return Config{}, fmt.Errorf("%w: the timezone is unknown", errInvalidConfig)
 	}
 
-	cfg.Currency = resolveVal(*flagCurrency, getenv("MONEYTRACKER_CURRENCY"), "CHF")
+	cfg.Currency = resolve("currency", "MONEYTRACKER_CURRENCY", "CHF")
 
-	var rawSourceCurrencies string
-	if flagSet["source_currencies"] {
-		rawSourceCurrencies = *flagSourceCurrencies
-	} else {
-		rawSourceCurrencies = resolveVal("", getenv("MONEYTRACKER_SOURCE_CURRENCIES"), "USD")
+	// Default source currencies to USD only when the stored currency is a valid ISO 4217 code.
+	defaultSourceCurrencies := ""
+	if model.ValidateCurrencyCode(cfg.Currency) == nil {
+		defaultSourceCurrencies = "USD"
 	}
+	rawSourceCurrencies := resolve("source_currencies", "MONEYTRACKER_SOURCE_CURRENCIES", defaultSourceCurrencies)
 	if rawSourceCurrencies != "" {
 		normalizedSources, err := model.NormalizeSourceCurrencies(rawSourceCurrencies)
 		if err != nil {
@@ -207,37 +284,42 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 		cfg.SourceCurrencies = normalizedSources
 	}
 
-	fxURLVal := resolveVal(*flagFXAPIURL, getenv("MONEYTRACKER_FX_API_URL"), "https://api.frankfurter.dev/v1/latest")
+	fxURLVal := resolve("fx_api_url", "MONEYTRACKER_FX_API_URL", "https://api.frankfurter.dev/v1/latest")
 	if err := validateHTTPURL(fxURLVal); err != nil {
 		return Config{}, fmt.Errorf("%w: fx_api_url: %v", errInvalidConfig, err)
 	}
-	cfg.FXAPIURL = strings.TrimSpace(fxURLVal)
+	cfg.FXAPIURL = fxURLVal
 
-	fxCacheTTL, err := parsePositiveDuration(*flagFXCacheTTL, getenv("MONEYTRACKER_FX_CACHE_TTL"), "1h", "fx_cache_ttl")
+	fxCacheTTL, err := parseBoundedDuration(
+		resolve("fx_cache_ttl", "MONEYTRACKER_FX_CACHE_TTL", "1h"),
+		"fx_cache_ttl",
+		minFXCacheTTL,
+		maxFXCacheTTL,
+	)
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.FXCacheTTL = fxCacheTTL
 
-	cfg.PageTitle = resolveVal(*flagPageTitle, getenv("MONEYTRACKER_PAGE_TITLE"), "Money Tracker")
+	cfg.PageTitle = resolve("page_title", "MONEYTRACKER_PAGE_TITLE", "Money Tracker")
 
-	defNoteStr := resolveVal(*flagDefNotes, getenv("MONEYTRACKER_DEFAULT_NOTE_COUNT"), "20")
+	defNoteStr := resolve("default_note_count", "MONEYTRACKER_DEFAULT_NOTE_COUNT", "20")
 	defNoteVal, err := strconv.Atoi(defNoteStr)
 	if err != nil || defNoteVal < 1 {
 		return Config{}, fmt.Errorf("%w: default_note_count must be a positive integer", errInvalidConfig)
 	}
 	cfg.DefaultNoteCount = defNoteVal
 
-	maxNoteStr := resolveVal(*flagMaxNotes, getenv("MONEYTRACKER_MAX_NOTE_COUNT"), "500")
+	maxNoteStr := resolve("max_note_count", "MONEYTRACKER_MAX_NOTE_COUNT", "500")
 	maxNoteVal, err := strconv.Atoi(maxNoteStr)
 	if err != nil || maxNoteVal < cfg.DefaultNoteCount || maxNoteVal > 10000 {
 		return Config{}, fmt.Errorf("%w: max_note_count must be between default_note_count and 10000", errInvalidConfig)
 	}
 	cfg.MaxNoteCount = maxNoteVal
 
-	cfg.AllowanceAuthor = resolveVal(*flagAuthor, getenv("MONEYTRACKER_ALLOWANCE_AUTHOR"), "system")
+	cfg.AllowanceAuthor = resolve("allowance_author", "MONEYTRACKER_ALLOWANCE_AUTHOR", "system")
 
-	bdayIncStr := resolveVal(*flagBdayInc, getenv("MONEYTRACKER_BIRTHDAY_INCREMENT"), "0.00")
+	bdayIncStr := resolve("birthday_increment", "MONEYTRACKER_BIRTHDAY_INCREMENT", "0.00")
 	bdayInc, err := money.ParseAmount(bdayIncStr)
 	if err != nil {
 		return Config{}, fmt.Errorf("%w: birthday_increment: %v", errInvalidConfig, err)
@@ -247,42 +329,57 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 	}
 	cfg.BirthdayAllowanceIncrement = bdayInc
 
-	cfg.AddUser = resolveVal(*flagAddUser, getenv("MONEYTRACKER_ADD_USER"), "")
+	cfg.AddUser = resolve("add_user", "MONEYTRACKER_ADD_USER", "")
 	if cfg.AddUser != "" {
 		if err := model.ValidateUsername(cfg.AddUser); err != nil {
 			return Config{}, fmt.Errorf("%w: add_user: %v", errInvalidConfig, err)
 		}
 	}
 
-	cfg.AddAdmin = resolveVal(*flagAddAdmin, getenv("MONEYTRACKER_ADD_ADMIN"), "")
+	cfg.AddAdmin = resolve("add_admin", "MONEYTRACKER_ADD_ADMIN", "")
 	if cfg.AddAdmin != "" {
 		if err := model.ValidateUsername(cfg.AddAdmin); err != nil {
 			return Config{}, fmt.Errorf("%w: add_admin: %v", errInvalidConfig, err)
 		}
 	}
 
-	rTimeout, err := parsePositiveDuration(*flagReadTimeout, getenv("MONEYTRACKER_READ_TIMEOUT"), "15s", "read_timeout")
+	rTimeout, err := parseBoundedDuration(
+		resolve("read_timeout", "MONEYTRACKER_READ_TIMEOUT", "15s"),
+		"read_timeout",
+		minHTTPTimeout,
+		maxHTTPTimeout,
+	)
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.ReadTimeout = rTimeout
 
-	wTimeout, err := parsePositiveDuration(*flagWriteTimeout, getenv("MONEYTRACKER_WRITE_TIMEOUT"), "15s", "write_timeout")
+	wTimeout, err := parseBoundedDuration(
+		resolve("write_timeout", "MONEYTRACKER_WRITE_TIMEOUT", "15s"),
+		"write_timeout",
+		minHTTPTimeout,
+		maxHTTPTimeout,
+	)
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.WriteTimeout = wTimeout
 
-	sTimeout, err := parsePositiveDuration(*flagShutdownTimeout, getenv("MONEYTRACKER_SHUTDOWN_TIMEOUT"), "10s", "shutdown_timeout")
+	sTimeout, err := parseBoundedDuration(
+		resolve("shutdown_timeout", "MONEYTRACKER_SHUTDOWN_TIMEOUT", "10s"),
+		"shutdown_timeout",
+		minHTTPTimeout,
+		maxHTTPTimeout,
+	)
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.ShutdownTimeout = sTimeout
 
-	vStr := resolveVal(*flagVerbose, getenv("MONEYTRACKER_VERBOSE"), "0")
+	vStr := resolve("v", "MONEYTRACKER_VERBOSE", "0")
 	vVal, err := strconv.Atoi(vStr)
 	if err != nil || vVal < 0 || vVal > 2 {
-		return Config{}, fmt.Errorf("%w: the verbose level must be 0, 1, or 2", errInvalidConfig)
+		return Config{}, fmt.Errorf("%w: the verbosity level must be 0, 1, or 2", errInvalidConfig)
 	}
 	cfg.Verbose = vVal
 
@@ -295,52 +392,109 @@ func Parse(args []string, getenv func(string) string) (Config, error) {
 
 // Usage returns the command help text.
 func Usage() string {
-	return `Usage: moneytracker [flags]
+	var b strings.Builder
+	b.WriteString("Usage: moneytracker [flags]\n\nFlags:\n")
 
-Flags:
-  --db_path string              Path to the SQLite database file (required)
-  --listen_mode string          Listen mode: tcp or tsnet (default: tcp)
-  --listen_addr string          Listen address (default: :8080 for tcp, :80 for tsnet)
-  --tailscale_dir string        Path to the Tailscale state directory
-  --tailscale_hostname string   Tailscale hostname (default: mt)
-  --auth_header string          Name of the HTTP authentication header (default: X-Webauth-User)
-  --trusted_proxies string      Comma-separated list of trusted proxy CIDRs
-  --timezone string             Timezone for display and scheduling (default: Europe/Zurich)
-  --currency string             Currency display symbol (default: CHF)
-  --source_currencies string    Comma-separated list of source currency codes (default: USD)
-  --fx_api_url string           Exchange rate API endpoint URL (default: https://api.frankfurter.dev/v1/latest)
-  --fx_cache_ttl duration       Cache duration for exchange rates (default: 1h)
-  --page_title string           Title for the web page (default: Money Tracker)
-  --default_note_count int      Default number of notes to display (default: 20)
-  --max_note_count int          Maximum number of notes that a query permits (default: 500)
-  --allowance_author string     Author name for automated allowance notes (default: system)
-  --birthday_increment string   Birthday allowance increment (default: 0.00)
-  --add_user string             Optional username to add on start
-  --add_admin string            Optional administrator username to add or promote on start
-  --read_timeout duration       HTTP read timeout (default: 15s)
-  --write_timeout duration      HTTP write timeout (default: 15s)
-  --shutdown_timeout duration   Timeout duration for a graceful stop (default: 10s)
-  --v int                       Logging verbosity level from 0 to 2 (default: 0)
-`
+	maxLeft := 0
+	for _, spec := range flagSpecs {
+		leftLen := len("--") + len(spec.name) + 1 + len(spec.typeName)
+		if leftLen > maxLeft {
+			maxLeft = leftLen
+		}
+	}
+
+	colWidth := maxLeft + 3
+	for _, spec := range flagSpecs {
+		left := "--" + spec.name + " " + spec.typeName
+		b.WriteString("  ")
+		b.WriteString(left)
+		b.WriteString(strings.Repeat(" ", colWidth-len(left)))
+		b.WriteString(spec.usage)
+		if spec.note != "" {
+			b.WriteByte(' ')
+			b.WriteString(spec.note)
+		}
+		b.WriteByte('\n')
+	}
+
+	return b.String()
 }
 
-func resolveVal(flagVal string, envVal string, defaultVal string) string {
-	if flagVal != "" {
-		return flagVal
+func parseBoundedDuration(raw, field string, minVal, maxVal time.Duration) (time.Duration, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return 0, fmt.Errorf("%w: %s must be a duration between %s and %s", errInvalidConfig, field, minVal, maxVal)
 	}
-	if envVal != "" {
-		return envVal
-	}
-	return defaultVal
-}
-
-func parsePositiveDuration(flagVal, envVal, defaultVal, field string) (time.Duration, error) {
-	raw := resolveVal(flagVal, envVal, defaultVal)
 	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return 0, fmt.Errorf("%w: %s must be a positive duration", errInvalidConfig, field)
+	if err != nil || d < minVal || d > maxVal {
+		return 0, fmt.Errorf("%w: %s must be a duration between %s and %s", errInvalidConfig, field, minVal, maxVal)
 	}
 	return d, nil
+}
+
+func validateListenAddr(addr string) error {
+	if addr == "" || strings.TrimSpace(addr) != addr {
+		return errors.New("the listen address must not be empty or contain surrounding spaces")
+	}
+	for i := 0; i < len(addr); i++ {
+		if addr[i] <= 32 || addr[i] >= 127 {
+			return errors.New("the listen address must not contain spaces or control characters")
+		}
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return errors.New("the listen address must use host:port format")
+	}
+	if port == "" {
+		return errors.New("the listen address must include a port")
+	}
+	if isASCIIUnsignedInt(port) {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 0 || n > 65535 {
+			return errors.New("the listen address port must be between 0 and 65535")
+		}
+		return nil
+	}
+	if port[0] == '+' || port[0] == '-' {
+		return errors.New("the listen address port must be a valid TCP port")
+	}
+	n, err := net.LookupPort("tcp", port)
+	if err != nil || n < 0 || n > 65535 {
+		return errors.New("the listen address port must be a valid TCP port")
+	}
+	return nil
+}
+
+func isASCIIUnsignedInt(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateTailscaleHostname(host string) error {
+	if host == "" || strings.TrimSpace(host) != host {
+		return errors.New("the Tailscale hostname must not be empty or contain surrounding spaces")
+	}
+	if len(host) > 63 {
+		return errors.New("the Tailscale hostname exceeds 63 characters")
+	}
+	if host[0] == '-' || host[len(host)-1] == '-' {
+		return errors.New("the Tailscale hostname must not start or end with a hyphen")
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '-' {
+			return errors.New("the Tailscale hostname must use only ASCII letters, digits, or hyphens")
+		}
+	}
+	return nil
 }
 
 func validateHTTPURL(raw string) error {
@@ -352,13 +506,31 @@ func validateHTTPURL(raw string) error {
 	if err != nil {
 		return err
 	}
-	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return errors.New("the URL must use http or https with a host")
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return errors.New("the URL must use http or https")
+	}
+	if parsed.Opaque != "" {
+		return errors.New("the URL must not be opaque")
+	}
+	if parsed.Hostname() == "" {
+		return errors.New("the URL must include a host")
+	}
+	if parsed.User != nil {
+		return errors.New("the URL must not include user credentials")
+	}
+	if parsed.RawQuery != "" || parsed.ForceQuery {
+		return errors.New("the URL must not include a query string")
+	}
+	if parsed.Fragment != "" || strings.Contains(trimmed, "#") {
+		return errors.New("the URL must not include a fragment")
 	}
 	return nil
 }
 
 func canonicalizePath(p string, expectDir bool) (string, error) {
+	if strings.TrimSpace(p) != p {
+		return "", errors.New("the path contains leading or trailing spaces")
+	}
 	if strings.ContainsRune(p, 0) {
 		return "", errors.New("the path contains a NUL byte")
 	}
@@ -366,46 +538,111 @@ func canonicalizePath(p string, expectDir bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+
+	if !expectDir {
+		lfi, lerr := os.Lstat(abs)
+		if lerr == nil {
+			if lfi.Mode()&os.ModeSymlink != 0 {
+				return "", errors.New("the database path cannot use a symlink")
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return "", lerr
+		}
+	}
+
 	fi, err := os.Stat(abs)
 	if err == nil {
-		if !expectDir && fi.IsDir() {
-			return "", errors.New("the database path points to a directory")
+		if !expectDir {
+			if fi.IsDir() {
+				return "", errors.New("the database path points to a directory")
+			}
+			if !fi.Mode().IsRegular() {
+				return "", errors.New("the database path must point to a regular file")
+			}
+			resolvedDir, rerr := filepath.EvalSymlinks(filepath.Dir(abs))
+			if rerr != nil {
+				return "", rerr
+			}
+			return filepath.Join(resolvedDir, filepath.Base(abs)), nil
 		}
-		if expectDir && !fi.IsDir() {
-			return "", errors.New("the directory path points to a regular file")
+		if !fi.IsDir() {
+			return "", errors.New("the directory path must point to a directory")
 		}
-		resolved, err := filepath.EvalSymlinks(abs)
-		if err == nil {
-			return resolved, nil
-		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		if lfi, lerr := os.Lstat(abs); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		return filepath.EvalSymlinks(abs)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+
+	if lfi, lerr := os.Lstat(abs); lerr == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 {
 			return "", errors.New("the path uses a dangling symlink")
 		}
-		parent := filepath.Dir(abs)
-		if pfi, perr := os.Stat(parent); perr == nil && pfi.IsDir() {
-			if rParent, rerr := filepath.EvalSymlinks(parent); rerr == nil {
-				return filepath.Join(rParent, filepath.Base(abs)), nil
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return "", lerr
+	}
+
+	missingParts := []string{filepath.Base(abs)}
+	cur := filepath.Dir(abs)
+	for {
+		cfi, cerr := os.Stat(cur)
+		if cerr == nil {
+			if !cfi.IsDir() {
+				return "", errors.New("a parent path does not point to a directory")
 			}
-		} else if errors.Is(perr, os.ErrNotExist) {
-			if plfi, plerr := os.Lstat(parent); plerr == nil && plfi.Mode()&os.ModeSymlink != 0 {
+			resolved, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			parts := make([]string, 0, 1+len(missingParts))
+			parts = append(parts, resolved)
+			for i := len(missingParts) - 1; i >= 0; i-- {
+				parts = append(parts, missingParts[i])
+			}
+			return filepath.Join(parts...), nil
+		}
+		if !errors.Is(cerr, os.ErrNotExist) {
+			return "", cerr
+		}
+		if lfi, lerr := os.Lstat(cur); lerr == nil {
+			if lfi.Mode()&os.ModeSymlink != 0 {
 				return "", errors.New("the parent path uses a dangling symlink")
 			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return "", lerr
 		}
-	} else if lfi, lerr := os.Lstat(abs); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
-		return "", errors.New("the path uses an invalid symlink")
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", cerr
+		}
+		missingParts = append(missingParts, filepath.Base(cur))
+		cur = parent
 	}
-	return abs, nil
 }
 
+// isValidHeaderToken enforces RFC 9110 section 5.6.2 token syntax.
 func isValidHeaderToken(s string) bool {
+	if s == "" {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c <= 32 || c >= 127 || c == ':' {
+		if !isHeaderTokenChar(s[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func isHeaderTokenChar(c byte) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	default:
+		return false
+	}
 }
 
 func parsePrefixOrIP(s string) (netip.Prefix, error) {
@@ -414,15 +651,97 @@ func parsePrefixOrIP(s string) (netip.Prefix, error) {
 		if err != nil {
 			return netip.Prefix{}, err
 		}
-		if p.Addr().Is4In6() && p.Bits() >= 96 {
-			return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96), nil
+		// Reject IPv4-mapped IPv6 prefixes shorter than 96 bits because auth unmaps IPv4-mapped peers to IPv4.
+		if p.Addr().Is4In6() {
+			if p.Bits() < 96 {
+				return netip.Prefix{}, errors.New("IPv4-mapped IPv6 prefixes require at least 96 bits")
+			}
+			return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked(), nil
 		}
-		return p, nil
+		return p.Masked(), nil
 	}
 	addr, err := netip.ParseAddr(s)
 	if err != nil {
 		return netip.Prefix{}, err
 	}
+	if addr.Zone() != "" {
+		return netip.Prefix{}, errors.New("IP addresses must not contain an IPv6 zone ID")
+	}
 	addr = addr.Unmap()
 	return netip.PrefixFrom(addr, addr.BitLen()), nil
+}
+
+func parseTrustedProxyTags(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, errors.New("the list must not contain only spaces")
+	}
+
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]struct{}, len(parts))
+	tags := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			return nil, errors.New("the list contains an empty item")
+		}
+		tag, ok := toLowerASCII(trimmed)
+		if !ok {
+			return nil, fmt.Errorf("item %q must use only ASCII characters", trimmed)
+		}
+		if !strings.HasPrefix(tag, "tag:") {
+			return nil, fmt.Errorf("item %q must start with the tag: prefix", trimmed)
+		}
+		name := strings.TrimPrefix(tag, "tag:")
+		if err := validateTailscaleTagName(name); err != nil {
+			return nil, fmt.Errorf("item %q: %v", trimmed, err)
+		}
+		if _, exists := seen[tag]; exists {
+			continue
+		}
+		seen[tag] = struct{}{}
+		tags = append(tags, tag)
+	}
+	return tags, nil
+}
+
+func toLowerASCII(s string) (string, bool) {
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 128 {
+			return "", false
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b), true
+}
+
+func validateTailscaleTagName(name string) error {
+	if name == "" {
+		return errors.New("the tag name must not be empty")
+	}
+	if len(name) > 63 {
+		return errors.New("the tag name exceeds 63 characters")
+	}
+	if name[0] < 'a' || name[0] > 'z' {
+		return errors.New("the tag name must start with an ASCII letter")
+	}
+	if name[len(name)-1] == '-' {
+		return errors.New("the tag name must not end with a hyphen")
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		isLetter := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !isDigit && c != '-' {
+			return errors.New("the tag name must use only ASCII letters, digits, or hyphens")
+		}
+	}
+	return nil
 }

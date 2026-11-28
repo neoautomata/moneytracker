@@ -24,6 +24,12 @@
     </header>
 
     <main>
+      {{if .AllowanceWarning}}
+      <div class="banner banner-warning" role="alert">
+        {{.AllowanceWarning}}
+      </div>
+      {{end}}
+
       {{if .StatusMessage}}
       <div class="banner banner-success" role="status">
         {{.StatusMessage}}
@@ -114,8 +120,8 @@
         <h2 id="notes-heading">Notes</h2>
         <div class="note-controls">
           <form action="/" method="get" class="inline">
-            <label for="note_count">How many notes:</label>
-            <input type="number" id="note_count" class="small" name="note_count" min="1" value="{{.NoteCount}}">
+            <label for="note_count">Number of notes:</label>
+            <input type="number" id="note_count" class="small" name="note_count" min="1"{{if gt .MaxNoteCount 0}} max="{{.MaxNoteCount}}"{{end}} value="{{.NoteCount}}">
             <input type="submit" value="Go">
           </form>
         </div>
@@ -145,7 +151,7 @@
     </main>
   </div>
 
-  <script>
+  <script nonce="{{.CSPNonce}}">
     {{if and (not .NeedsAdminSetup) (not .IsAdmin)}}
     (async function checkAdminAccess() {
       const header = document.getElementById('pageHeader');
@@ -185,15 +191,15 @@
 
       function parseMinorUnits(raw) {
         const match = /^([+-])?(\d+)(?:\.(\d{1,2}))?$/.exec(raw.trim());
-        if (!match) return null;
+        if (!match) return { ok: false, overflow: false };
         const negative = match[1] === '-';
         const whole = BigInt(match[2]);
         const fracStr = match[3] || '';
         const frac = fracStr.length === 0 ? 0n : fracStr.length === 1 ? BigInt(fracStr) * 10n : BigInt(fracStr);
         const absVal = whole * 100n + frac;
         const signed = negative ? -absVal : absVal;
-        if (signed < minInt64 || signed > maxInt64) return null;
-        return signed;
+        if (signed < minInt64 || signed > maxInt64) return { ok: false, overflow: true };
+        return { ok: true, value: signed };
       }
 
       function convertMinorUnits(minor, rateStr) {
@@ -278,15 +284,24 @@
           return;
         }
 
-        const minor = parseMinorUnits(rawVal);
-        if (minor === null) {
-          setPreviewMessage(preview, 'Enter a valid amount with up to two decimal places.', true);
+        const parsed = parseMinorUnits(rawVal);
+        if (!parsed.ok) {
+          if (parsed.overflow) {
+            setPreviewMessage(preview, 'The amount exceeds integer limits.', true);
+          } else {
+            setPreviewMessage(preview, 'Enter a valid amount with up to two decimal places.', true);
+          }
           return;
         }
 
+        const minor = parsed.value;
         const converted = convertMinorUnits(minor, entry.rate);
         if (converted === null) {
           setPreviewMessage(preview, 'The converted amount exceeds integer limits.', true);
+          return;
+        }
+        if (minor !== 0n && converted === 0n) {
+          setPreviewMessage(preview, 'The converted amount rounds to zero.', true);
           return;
         }
 
@@ -346,7 +361,8 @@
       });
       document.querySelectorAll('select.currency-select[data-kid-id]').forEach((select) => {
         select.addEventListener('change', () => {
-          if (ratesState.status === 'error') {
+          const selectedCurrency = select.value;
+          if (ratesState.status === 'error' || (ratesState.errors && ratesState.errors[selectedCurrency])) {
             loadRates(true);
           } else {
             updatePreview(select.dataset.kidId);
@@ -358,6 +374,14 @@
       loadRates(false);
     })();
     {{end}}
+    window.addEventListener('pageshow', () => {
+      const btn = document.getElementById('updateFormSubmit');
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Save';
+      }
+    });
+
     if (updateForm) {
       updateForm.addEventListener('submit', async function(event) {
         event.preventDefault();
@@ -401,7 +425,7 @@
             redirect: 'manual'
           });
 
-          if (response.type === 'opaqueredirect' || response.status !== 200) {
+          if (response.type === 'opaqueredirect') {
             const authTab = window.open('/update?check', '_blank');
             if (!authTab) {
               showAuthError('The browser blocked the popup. Allow popups to authenticate.', true);
@@ -410,28 +434,56 @@
             }
 
             let finished = false;
+            let authChannel = null;
             const cleanup = () => {
               finished = true;
               window.removeEventListener('message', messageHandler);
+              if (authChannel) {
+                authChannel.close();
+                authChannel = null;
+              }
               window.clearInterval(closeCheck);
+            };
+            const completeAuth = () => {
+              if (finished) return;
+              cleanup();
+              form.submit();
             };
             const messageHandler = (event) => {
               if (event.origin !== window.location.origin) return;
+              if (event.source !== authTab) return;
               if (event.data === 'auth_complete') {
-                cleanup();
-                form.submit();
+                completeAuth();
               }
             };
+            if (typeof BroadcastChannel === 'function') {
+              try {
+                authChannel = new BroadcastChannel('moneytracker_auth');
+                authChannel.addEventListener('message', (event) => {
+                  if (event.data === 'auth_complete') {
+                    completeAuth();
+                  }
+                });
+              } catch (err) {
+                authChannel = null;
+              }
+            }
             const closeCheck = window.setInterval(() => {
               if (!finished && authTab.closed) {
                 cleanup();
                 resetButton();
-                showAuthError('Authentication did not complete. Submit again to retry.', false);
+                showAuthError('Authentication did not complete. Save again to try again.', false);
               }
             }, 500);
             window.addEventListener('message', messageHandler);
-          } else {
+          } else if (response.status === 200) {
             form.submit();
+          } else if (response.status === 401 || response.status === 403) {
+            resetButton();
+            showAuthError('Your account cannot change balances.', false);
+          } else {
+            resetButton();
+            showAuthError('The server could not check your session. Try again.', false);
           }
         } catch (err) {
           resetButton();

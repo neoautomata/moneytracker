@@ -1,5 +1,5 @@
 {{define "styles"}}
-  <style>
+  <style nonce="{{.CSPNonce}}">
     :root {
       --color-bg: #F1F5F9;
       --color-surface: #FFFFFF;
@@ -190,6 +190,12 @@
       color: var(--color-negative);
     }
 
+    .banner-warning {
+      background: var(--color-warning-bg);
+      border-color: var(--color-warning-border);
+      color: var(--color-warning);
+    }
+
     .setup-banner {
       background: var(--color-warning-bg);
       border-color: var(--color-warning-border);
@@ -292,6 +298,16 @@
       flex-wrap: wrap;
       align-items: center;
       gap: 6px;
+    }
+
+    .inline-field-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-bottom: 0;
+      font-size: 0.8rem;
+      font-weight: 500;
+      color: var(--color-muted);
     }
 
     form.inline {

@@ -41,7 +41,7 @@ func newTestStore(t *testing.T) (*Store, *time.Location) {
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { _ = s.Close() })
 
 	loc, err := time.LoadLocation("Europe/Zurich")
 	if err != nil {
@@ -316,14 +316,14 @@ func TestStoreSchemaCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawDB.Close()
+	_ = rawDB.Close()
 
 	// Open the store to check column addition and settings initialization.
 	s, err := Open(ctx, dbPath, defaultTestSettings())
 	if err != nil {
 		t.Fatalf("Open compatibility db failed: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	if _, err := s.CreateUser(ctx, "compat_user", true); err != nil {
 		t.Fatalf("CreateUser on updated table failed: %v", err)
@@ -753,10 +753,10 @@ func TestStoreSchemaUpgrade(t *testing.T) {
 		('Frank', 1000, 500, '2026-01-01T00:00:00Z');
 	`
 	if _, err := rawDB.ExecContext(ctx, initialSchema); err != nil {
-		rawDB.Close()
+		_ = rawDB.Close()
 		t.Fatalf("seed initial db: %v", err)
 	}
-	rawDB.Close()
+	_ = rawDB.Close()
 
 	// Open with store.Open to check automatic column addition and pragmas.
 	defaults := defaultTestSettings()
@@ -764,7 +764,7 @@ func TestStoreSchemaUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open existing db failed: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	loc, _ := time.LoadLocation("Europe/Zurich")
 	kids, err := s.ListKids(ctx, loc)
@@ -862,7 +862,7 @@ func TestDatabaseFilePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	fi, err := os.Stat(dbPath)
 	if err != nil {
@@ -885,7 +885,7 @@ func TestDatabaseFilePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open existing file failed: %v", err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 
 	fi2, err := os.Stat(existingPath)
 	if err != nil {
@@ -908,7 +908,7 @@ func TestDatabaseFilePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open 0640 existing file failed: %v", err)
 	}
-	defer s3.Close()
+	defer func() { _ = s3.Close() }()
 
 	fi3, err := os.Stat(restrictedPath)
 	if err != nil {
@@ -952,7 +952,7 @@ func TestPreExistingSchemaCompatibility(t *testing.T) {
 	);`
 
 	if _, err := rawDB.Exec(initialSchema); err != nil {
-		rawDB.Close()
+		_ = rawDB.Close()
 		t.Fatalf("rawDB.Exec initialSchema failed: %v", err)
 	}
 
@@ -960,7 +960,7 @@ func TestPreExistingSchemaCompatibility(t *testing.T) {
 	secretPass := []byte("secret-password-bytes")
 	_, err = rawDB.Exec("INSERT INTO users (username, pass) VALUES (?, ?), (?, ?);", "alice", secretPass, "bob", []byte("bob-secret"))
 	if err != nil {
-		rawDB.Close()
+		_ = rawDB.Close()
 		t.Fatalf("insert users failed: %v", err)
 	}
 
@@ -970,7 +970,7 @@ func TestPreExistingSchemaCompatibility(t *testing.T) {
 		"Dana", 3500, 800, "2026-03-01T00:00:00Z",
 	)
 	if err != nil {
-		rawDB.Close()
+		_ = rawDB.Close()
 		t.Fatalf("insert kids failed: %v", err)
 	}
 
@@ -986,24 +986,24 @@ func TestPreExistingSchemaCompatibility(t *testing.T) {
 	}
 	ledgerBytes, err := json.Marshal(ledgerData)
 	if err != nil {
-		rawDB.Close()
+		_ = rawDB.Close()
 		t.Fatalf("marshal ledger failed: %v", err)
 	}
 	_, err = rawDB.Exec("INSERT INTO notes (value, ledger, created, author) VALUES (?, ?, ?, ?);",
 		"Monthly allowance", ledgerBytes, "2026-03-01 00:00:00", "system",
 	)
 	if err != nil {
-		rawDB.Close()
+		_ = rawDB.Close()
 		t.Fatalf("insert note failed: %v", err)
 	}
-	rawDB.Close()
+	_ = rawDB.Close()
 
 	// Open the pre-existing database with the store.
 	s, err := Open(ctx, dbPath, defaultTestSettings())
 	if err != nil {
 		t.Fatalf("Open pre-existing database failed: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	// Check that the store initializes default settings.
 	settings, err := s.Settings(ctx)
@@ -1106,15 +1106,15 @@ func TestPreExistingSchemaDuplicateRejection(t *testing.T) {
 	}
 	_, err = rawDB.Exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL, pass BLOB DEFAULT X'');`)
 	if err != nil {
-		rawDB.Close()
+		_ = rawDB.Close()
 		t.Fatalf("create users table failed: %v", err)
 	}
 	_, err = rawDB.Exec("INSERT INTO users (username) VALUES ('duplicate_user'), ('duplicate_user');")
 	if err != nil {
-		rawDB.Close()
+		_ = rawDB.Close()
 		t.Fatalf("insert duplicate users failed: %v", err)
 	}
-	rawDB.Close()
+	_ = rawDB.Close()
 
 	_, err = Open(ctx, userDBPath, defaultTestSettings())
 	if err == nil {
@@ -1132,15 +1132,15 @@ func TestPreExistingSchemaDuplicateRejection(t *testing.T) {
 	}
 	_, err = rawDB2.Exec(`CREATE TABLE kids (id INTEGER PRIMARY KEY, name TEXT NOT NULL, balance INTEGER, allowance INTEGER, lastAllowance DATETIME);`)
 	if err != nil {
-		rawDB2.Close()
+		_ = rawDB2.Close()
 		t.Fatalf("create kids table failed: %v", err)
 	}
 	_, err = rawDB2.Exec("INSERT INTO kids (name, balance, allowance, lastAllowance) VALUES ('DuplicateKid', 100, 50, '2026-01-01'), ('DuplicateKid', 200, 60, '2026-01-01');")
 	if err != nil {
-		rawDB2.Close()
+		_ = rawDB2.Close()
 		t.Fatalf("insert duplicate kids failed: %v", err)
 	}
-	rawDB2.Close()
+	_ = rawDB2.Close()
 
 	_, err = Open(ctx, kidDBPath, defaultTestSettings())
 	if err == nil {
@@ -1272,14 +1272,14 @@ func TestStoreListNotesMixedTimestampOrdering(t *testing.T) {
 	for rows.Next() {
 		var val, rawCreated string
 		if err := rows.Scan(&val, &rawCreated); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			t.Fatalf("scan raw note failed: %v", err)
 		}
 		if !strings.HasSuffix(rawCreated, "Z") {
 			t.Errorf("note %q stored raw created %q, want UTC RFC3339 ending with Z", val, rawCreated)
 		}
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	// Record an adjustment with a -05:00 timestamp (2026-03-01 07:30:00-05:00 = 12:30:00Z).
 	nyLoc := time.FixedZone("EST", -5*3600)
@@ -1354,7 +1354,7 @@ func TestStoreOpenSpecialCharactersFilename(t *testing.T) {
 
 	fi, err := os.Stat(dbPath)
 	if err != nil {
-		s.Close()
+		_ = s.Close()
 		t.Fatalf("Stat exact dbPath failed: %v", err)
 	}
 	if perm := fi.Mode().Perm(); perm != 0600 {
@@ -1370,7 +1370,7 @@ func TestStoreOpenSpecialCharactersFilename(t *testing.T) {
 	// Check that query parameters took effect (foreign_keys=on).
 	var fkEnabled int
 	if err := s.db.QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&fkEnabled); err != nil {
-		s.Close()
+		_ = s.Close()
 		t.Fatalf("query PRAGMA foreign_keys failed: %v", err)
 	}
 	if fkEnabled != 1 {
@@ -1382,20 +1382,20 @@ func TestStoreOpenSpecialCharactersFilename(t *testing.T) {
 	now := time.Date(2026, time.March, 1, 12, 0, 0, 0, loc)
 	kid, err := s.CreateKid(ctx, "SpecialKid", 1500, 200, now, "admin", 0, 0, now)
 	if err != nil {
-		s.Close()
+		_ = s.Close()
 		t.Fatalf("CreateKid failed: %v", err)
 	}
 	if err := s.RecordAdjustment(ctx, "admin", "Special path write", map[int64]int64{kid.ID: 250}, now.Add(time.Minute)); err != nil {
-		s.Close()
+		_ = s.Close()
 		t.Fatalf("RecordAdjustment failed: %v", err)
 	}
-	s.Close()
+	_ = s.Close()
 
 	s2, err := Open(ctx, dbPath, defaultTestSettings())
 	if err != nil {
 		t.Fatalf("reopen special chars db failed: %v", err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 
 	kids, err := s2.ListKids(ctx, loc)
 	if err != nil {
@@ -1527,10 +1527,10 @@ func TestStoreOpenEmptyAndFilePrefixHandling(t *testing.T) {
 	loc, _ := time.LoadLocation("Europe/Zurich")
 	now := time.Date(2026, time.March, 1, 12, 0, 0, 0, loc)
 	if _, err := s.CreateKid(ctx, "PrefixKid", 100, 50, now, "admin", 0, 0, now); err != nil {
-		s.Close()
+		_ = s.Close()
 		t.Fatalf("CreateKid failed: %v", err)
 	}
-	s.Close()
+	_ = s.Close()
 
 	cleanFile := filepath.Join(tempDir, "file:test.db")
 	fi, err := os.Lstat(cleanFile)
@@ -1591,7 +1591,7 @@ func TestStoreScanNotesTextColumnUTC(t *testing.T) {
 		author TEXT NOT NULL
 	);`
 	if _, err := rawDB.ExecContext(ctx, schema); err != nil {
-		rawDB.Close()
+		_ = rawDB.Close()
 		t.Fatalf("create notes table failed: %v", err)
 	}
 
@@ -1639,17 +1639,17 @@ func TestStoreScanNotesTextColumnUTC(t *testing.T) {
 
 	for _, r := range rows {
 		if _, err := rawDB.ExecContext(ctx, `INSERT INTO notes (value, ledger, created, author) VALUES (?, NULL, ?, ?);`, r.value, r.created, "legacy"); err != nil {
-			rawDB.Close()
+			_ = rawDB.Close()
 			t.Fatalf("insert note %q failed: %v", r.value, err)
 		}
 	}
-	rawDB.Close()
+	_ = rawDB.Close()
 
 	s, err := Open(ctx, dbPath, defaultTestSettings())
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	loc, err := time.LoadLocation("Europe/Zurich")
 	if err != nil {
@@ -1745,7 +1745,7 @@ func TestStoreDSTMidnightSpringForward(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open failed: %v", err)
 			}
-			defer st.Close()
+			defer func() { _ = st.Close() }()
 
 			lastDate, err := model.ParseCalendarDate(tc.initialDate, havana)
 			if err != nil {
@@ -1837,14 +1837,14 @@ func TestStoreScanKidsNaiveTextDSTPreservation(t *testing.T) {
 		lastAllowance TEXT NOT NULL
 	);`
 	if _, err := rawDB.ExecContext(ctx, schema); err != nil {
-		rawDB.Close()
+		_ = rawDB.Close()
 		t.Fatalf("create kids table failed: %v", err)
 	}
 	if _, err := rawDB.ExecContext(ctx, `INSERT INTO kids (name, balance, allowance, lastAllowance) VALUES ('Sofia', 1000, 500, '2026-03-08 00:00:00');`); err != nil {
-		rawDB.Close()
+		_ = rawDB.Close()
 		t.Fatalf("insert child account failed: %v", err)
 	}
-	rawDB.Close()
+	_ = rawDB.Close()
 
 	settings := defaultTestSettings()
 	settings.Timezone = "America/Havana"
@@ -1852,7 +1852,7 @@ func TestStoreScanKidsNaiveTextDSTPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	// Check that scanKids preserves 2026-03-08 without a backward shift to 2026-03-07.
 	kids, err := st.ListKids(ctx, havana)
@@ -1993,7 +1993,7 @@ func TestStoreSourceCurrenciesSettingsPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	loaded, err := s.Settings(ctx)
 	if err != nil {
@@ -2028,5 +2028,580 @@ func TestStoreSourceCurrenciesSettingsPersistence(t *testing.T) {
 	}
 	if cleared.SourceCurrencies != "" {
 		t.Fatalf("cleared SourceCurrencies = %q, want empty", cleared.SourceCurrencies)
+	}
+}
+
+func TestStoreTwoAdminsConcurrentDeleteAndDemote(t *testing.T) {
+	s, _ := newTestStore(t)
+	ctx := context.Background()
+
+	admin1, err := s.CreateUser(ctx, "admin1", true)
+	if err != nil {
+		t.Fatalf("CreateUser admin1 failed: %v", err)
+	}
+	admin2, err := s.CreateUser(ctx, "admin2", true)
+	if err != nil {
+		t.Fatalf("CreateUser admin2 failed: %v", err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+
+	run := func(fn func() error) {
+		defer wg.Done()
+		<-start
+		errCh <- fn()
+	}
+
+	wg.Add(4)
+	go run(func() error { return s.DeleteUser(ctx, admin1.ID) })
+	go run(func() error { return s.DeleteUser(ctx, admin2.ID) })
+	go run(func() error { return s.SetUserAdmin(ctx, admin1.ID, false) })
+	go run(func() error { return s.SetUserAdmin(ctx, admin2.ID, false) })
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	var successes int
+	for err := range errCh {
+		if err == nil {
+			successes++
+		} else if !errors.Is(err, ErrLastAdmin) && !errors.Is(err, ErrUserNotFound) {
+			t.Errorf("unexpected error during concurrent admin removal: %v", err)
+		}
+	}
+	if successes == 0 {
+		t.Fatal("expected at least one concurrent operation on 2 admins to succeed")
+	}
+
+	remaining, err := s.CountAdmins(ctx)
+	if err != nil {
+		t.Fatalf("CountAdmins failed: %v", err)
+	}
+	if remaining != 1 {
+		t.Fatalf("remaining admins = %d, want exactly 1", remaining)
+	}
+}
+
+func TestStoreCrossZoneLastAllowanceNormalization(t *testing.T) {
+	s, loc := newTestStore(t)
+	ctx := context.Background()
+
+	// 2026-03-01 23:30 UTC is 2026-03-02 00:30 in Europe/Zurich (+01:00).
+	utcInput := time.Date(2026, time.March, 1, 23, 30, 0, 0, time.UTC)
+	now := time.Date(2026, time.March, 10, 12, 0, 0, 0, loc)
+
+	kid, err := s.CreateKid(ctx, "Nora", 1000, 500, utcInput, "admin", 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateKid failed: %v", err)
+	}
+
+	wantStart := model.StartOfDay(2026, time.March, 2, loc)
+	if !kid.LastAllowance.Equal(wantStart) {
+		t.Fatalf("CreateKid LastAllowance = %v, want %v", kid.LastAllowance, wantStart)
+	}
+	if kid.AllowanceDay != 2 {
+		t.Fatalf("CreateKid AllowanceDay = %d, want 2", kid.AllowanceDay)
+	}
+
+	// Update with a cross-zone timestamp from UTC-5 (2026-04-14 23:30-05:00 = 2026-04-15 06:30+02:00).
+	nyLoc := time.FixedZone("EST", -5*3600)
+	updateInput := time.Date(2026, time.April, 14, 23, 30, 0, 0, nyLoc)
+	if err := s.UpdateKid(ctx, kid.ID, "Nora", 600, updateInput, 0, 0, now); err != nil {
+		t.Fatalf("UpdateKid failed: %v", err)
+	}
+
+	kids, err := s.ListKids(ctx, loc)
+	if err != nil {
+		t.Fatalf("ListKids failed: %v", err)
+	}
+	wantUpdated := model.StartOfDay(2026, time.April, 15, loc)
+	if !kids[0].LastAllowance.Equal(wantUpdated) {
+		t.Fatalf("UpdateKid LastAllowance = %v, want %v", kids[0].LastAllowance, wantUpdated)
+	}
+	if kids[0].AllowanceDay != 15 {
+		t.Fatalf("UpdateKid AllowanceDay = %d, want 15", kids[0].AllowanceDay)
+	}
+
+	// Out-of-range years fail validation.
+	ancient := time.Date(26, time.January, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := s.CreateKid(ctx, "Ancient", 0, 100, ancient, "admin", 0, 0, now); !errors.Is(err, model.ErrInvalidKid) {
+		t.Fatalf("CreateKid year 0026 err = %v, want ErrInvalidKid", err)
+	}
+	if err := s.UpdateKid(ctx, kid.ID, "Nora", 600, ancient, 0, 0, now); !errors.Is(err, model.ErrInvalidKid) {
+		t.Fatalf("UpdateKid year 0026 err = %v, want ErrInvalidKid", err)
+	}
+}
+
+func TestStoreUpgradeNonISOCurrencyWithDefaultSourceCurrencies(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "non_iso_upgrade.db")
+	ctx := context.Background()
+
+	rawDB, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open failed: %v", err)
+	}
+	seedSQL := `
+	CREATE TABLE settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	);
+	INSERT INTO settings (key, value) VALUES
+		('page_title', 'Family Bank'),
+		('currency', 'Fr.'),
+		('timezone', 'Europe/Zurich'),
+		('default_note_count', '20'),
+		('max_note_count', '500'),
+		('allowance_author', 'system'),
+		('birthday_allowance_increment', '0');`
+	if _, err := rawDB.ExecContext(ctx, seedSQL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed non-ISO currency db failed: %v", err)
+	}
+	_ = rawDB.Close()
+
+	defaults := defaultTestSettings()
+	defaults.SourceCurrencies = "USD"
+
+	s, err := Open(ctx, dbPath, defaults)
+	if err != nil {
+		t.Fatalf("Open with non-ISO stored currency and default SourceCurrencies failed: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	settings, err := s.Settings(ctx)
+	if err != nil {
+		t.Fatalf("Settings failed: %v", err)
+	}
+	if settings.Currency != "Fr." {
+		t.Fatalf("Currency = %q, want Fr.", settings.Currency)
+	}
+	if settings.SourceCurrencies != "" {
+		t.Fatalf("SourceCurrencies = %q, want empty string", settings.SourceCurrencies)
+	}
+}
+
+func TestStoreBirthdayEditAfterSameYearIncrementNoDuplicate(t *testing.T) {
+	s, loc := newTestStore(t)
+	ctx := context.Background()
+
+	settings, err := s.Settings(ctx)
+	if err != nil {
+		t.Fatalf("Settings failed: %v", err)
+	}
+	settings.BirthdayAllowanceIncrement = 200
+	if err := s.UpdateSettings(ctx, settings); err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+
+	march1 := time.Date(2026, time.March, 1, 0, 0, 0, 0, loc)
+	kid, err := s.CreateKid(ctx, "Maya", 1000, 500, march1, "admin", 3, 15, march1)
+	if err != nil {
+		t.Fatalf("CreateKid failed: %v", err)
+	}
+
+	// Trigger the 2026 birthday increment on March 20.
+	march20 := time.Date(2026, time.March, 20, 12, 0, 0, 0, loc)
+	if err := s.ApplyAllowance(ctx, march20); err != nil {
+		t.Fatalf("ApplyAllowance March 20 failed: %v", err)
+	}
+	kids, err := s.ListKids(ctx, loc)
+	if err != nil {
+		t.Fatalf("ListKids failed: %v", err)
+	}
+	if kids[0].Allowance != 700 || kids[0].LastBirthdayYear != 2026 {
+		t.Fatalf("after March 20 increment got allowance=%d year=%d, want 700 and 2026", kids[0].Allowance, kids[0].LastBirthdayYear)
+	}
+
+	// Edit birthday to April 10 on March 20 (later in the same year).
+	if err := s.UpdateKid(ctx, kid.ID, "Maya", kids[0].Allowance, kids[0].LastAllowance, 4, 10, march20); err != nil {
+		t.Fatalf("UpdateKid birthday edit failed: %v", err)
+	}
+
+	// Advance to April 15, 2026: monthly allowance runs, but no duplicate 2026 birthday increment runs.
+	april15 := time.Date(2026, time.April, 15, 12, 0, 0, 0, loc)
+	if err := s.ApplyAllowance(ctx, april15); err != nil {
+		t.Fatalf("ApplyAllowance April 15 failed: %v", err)
+	}
+	kids, err = s.ListKids(ctx, loc)
+	if err != nil {
+		t.Fatalf("ListKids after April 15 failed: %v", err)
+	}
+	if kids[0].Allowance != 700 {
+		t.Fatalf("Allowance after April 15 = %d, want 700 (no duplicate increment in 2026)", kids[0].Allowance)
+	}
+	if kids[0].LastBirthdayYear != 2026 {
+		t.Fatalf("LastBirthdayYear = %d, want 2026", kids[0].LastBirthdayYear)
+	}
+
+	// Advance to April 15, 2027: the 2027 birthday increment fires once.
+	april2027 := time.Date(2027, time.April, 15, 12, 0, 0, 0, loc)
+	if err := s.ApplyAllowance(ctx, april2027); err != nil {
+		t.Fatalf("ApplyAllowance April 2027 failed: %v", err)
+	}
+	kids, err = s.ListKids(ctx, loc)
+	if err != nil {
+		t.Fatalf("ListKids after April 2027 failed: %v", err)
+	}
+	if kids[0].Allowance != 900 || kids[0].LastBirthdayYear != 2027 {
+		t.Fatalf("after April 2027 got allowance=%d year=%d, want 900 and 2027", kids[0].Allowance, kids[0].LastBirthdayYear)
+	}
+}
+
+func TestStoreRecordAdjustmentZeroDeltaAndValidation(t *testing.T) {
+	s, loc := newTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, time.March, 1, 12, 0, 0, 0, loc)
+
+	alice, err := s.CreateKid(ctx, "Alice", 1000, 0, now, "admin", 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateKid Alice failed: %v", err)
+	}
+	bob, err := s.CreateKid(ctx, "Bob", 2000, 0, now, "admin", 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateKid Bob failed: %v", err)
+	}
+
+	// Zero-delta map with empty or whitespace note returns ErrNoChanges.
+	if err := s.RecordAdjustment(ctx, "admin", "   ", map[int64]int64{alice.ID: 0}, now); !errors.Is(err, ErrNoChanges) {
+		t.Fatalf("zero-delta adjustment err = %v, want ErrNoChanges", err)
+	}
+
+	// Empty author or control chars fail validation.
+	if err := s.RecordAdjustment(ctx, "", "Note", map[int64]int64{alice.ID: 100}, now); err == nil {
+		t.Fatal("expected error for empty author, got nil")
+	}
+	if err := s.RecordAdjustment(ctx, "bad\nauthor", "Note", map[int64]int64{alice.ID: 100}, now); err == nil {
+		t.Fatal("expected error for control char in author, got nil")
+	}
+
+	// Zero timestamp fails validation.
+	if err := s.RecordAdjustment(ctx, "admin", "Note", map[int64]int64{alice.ID: 100}, time.Time{}); err == nil {
+		t.Fatal("expected error for zero timestamp, got nil")
+	}
+
+	// Mixed zero and non-zero delta filters out the zero-delta entry and trims note text.
+	if err := s.RecordAdjustment(ctx, "admin", "  Bonus  ", map[int64]int64{alice.ID: 0, bob.ID: 250}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("mixed delta RecordAdjustment failed: %v", err)
+	}
+
+	notes, err := s.listNotes(ctx, 1, loc)
+	if err != nil {
+		t.Fatalf("listNotes failed: %v", err)
+	}
+	if len(notes) != 1 {
+		t.Fatalf("len(notes) = %d, want 1", len(notes))
+	}
+	if notes[0].Value != "Bonus" {
+		t.Errorf("note Value = %q, want Bonus", notes[0].Value)
+	}
+	if len(notes[0].Ledger) != 1 || notes[0].Ledger[0].KidID != bob.ID || notes[0].Ledger[0].Diff != 250 {
+		t.Fatalf("unexpected ledger entries: %+v", notes[0].Ledger)
+	}
+}
+
+func TestStoreLoadHomeDataSingleKidOverflowAndEffectiveNoteCount(t *testing.T) {
+	s, loc := newTestStore(t)
+	ctx := context.Background()
+	jan1 := time.Date(2026, time.January, 1, 0, 0, 0, 0, loc)
+
+	if _, err := s.CreateKid(ctx, "OverflowKid", math.MaxInt64-10, 500, jan1, "admin", 0, 0, jan1); err != nil {
+		t.Fatalf("CreateKid OverflowKid failed: %v", err)
+	}
+	if _, err := s.CreateKid(ctx, "HealthyKid", 1000, 500, jan1, "admin", 0, 0, jan1); err != nil {
+		t.Fatalf("CreateKid HealthyKid failed: %v", err)
+	}
+
+	march15 := time.Date(2026, time.March, 15, 12, 0, 0, 0, loc)
+	// Request an out-of-range note count (99999) so LoadHomeData falls back to DefaultNoteCount (20).
+	homeData, err := s.LoadHomeData(ctx, 99999, march15)
+	if err != nil {
+		t.Fatalf("LoadHomeData failed on single-kid overflow: %v", err)
+	}
+	if !errors.Is(homeData.AllowanceError, money.ErrAmountOverflow) {
+		t.Fatalf("homeData.AllowanceError = %v, want ErrAmountOverflow", homeData.AllowanceError)
+	}
+	if homeData.EffectiveNoteCount != 20 {
+		t.Fatalf("homeData.EffectiveNoteCount = %d, want 20", homeData.EffectiveNoteCount)
+	}
+
+	byName := make(map[string]model.Kid, len(homeData.Kids))
+	for _, k := range homeData.Kids {
+		byName[k.Name] = k
+	}
+	if byName["HealthyKid"].Balance != 2000 {
+		t.Fatalf("HealthyKid.Balance = %d, want 2000", byName["HealthyKid"].Balance)
+	}
+	if byName["OverflowKid"].Balance != math.MaxInt64-10 {
+		t.Fatalf("OverflowKid.Balance = %d, want unchanged %d", byName["OverflowKid"].Balance, math.MaxInt64-10)
+	}
+
+	// Verify explicit valid note count is returned on EffectiveNoteCount.
+	homeValid, err := s.LoadHomeData(ctx, 7, jan1)
+	if err != nil {
+		t.Fatalf("LoadHomeData valid note count failed: %v", err)
+	}
+	if homeValid.EffectiveNoteCount != 7 {
+		t.Fatalf("homeValid.EffectiveNoteCount = %d, want 7", homeValid.EffectiveNoteCount)
+	}
+}
+
+func TestStoreAllowanceDayPersistenceAcrossShortMonths(t *testing.T) {
+	s, loc := newTestStore(t)
+	ctx := context.Background()
+
+	jan31 := time.Date(2025, time.January, 31, 0, 0, 0, 0, loc)
+	kid, err := s.CreateKid(ctx, "MonthEnd", 0, 500, jan31, "admin", 0, 0, jan31)
+	if err != nil {
+		t.Fatalf("CreateKid failed: %v", err)
+	}
+	if kid.AllowanceDay != 31 {
+		t.Fatalf("AllowanceDay = %d, want 31", kid.AllowanceDay)
+	}
+
+	steps := []struct {
+		now         time.Time
+		wantDate    string
+		wantBalance int64
+	}{
+		{now: time.Date(2025, time.March, 5, 12, 0, 0, 0, loc), wantDate: "2025-02-28", wantBalance: 500},
+		{now: time.Date(2025, time.April, 5, 12, 0, 0, 0, loc), wantDate: "2025-03-31", wantBalance: 1000},
+		{now: time.Date(2025, time.May, 5, 12, 0, 0, 0, loc), wantDate: "2025-04-30", wantBalance: 1500},
+		{now: time.Date(2025, time.June, 5, 12, 0, 0, 0, loc), wantDate: "2025-05-31", wantBalance: 2000},
+	}
+
+	for _, step := range steps {
+		homeData, err := s.LoadHomeData(ctx, 20, step.now)
+		if err != nil {
+			t.Fatalf("LoadHomeData(%v) failed: %v", step.now, err)
+		}
+		if len(homeData.Kids) != 1 {
+			t.Fatalf("len(Kids) = %d, want 1", len(homeData.Kids))
+		}
+		got := homeData.Kids[0]
+		if gotDate := got.LastAllowance.In(loc).Format("2006-01-02"); gotDate != step.wantDate {
+			t.Fatalf("at %v LastAllowance = %s, want %s", step.now, gotDate, step.wantDate)
+		}
+		if got.AllowanceDay != 31 {
+			t.Fatalf("at %v AllowanceDay = %d, want 31", step.now, got.AllowanceDay)
+		}
+		if got.Balance != step.wantBalance {
+			t.Fatalf("at %v Balance = %d, want %d", step.now, got.Balance, step.wantBalance)
+		}
+	}
+}
+
+func TestStoreOpenRejectsWALAndSHMSymlinksAndInvalidDefaults(t *testing.T) {
+	tempDir := t.TempDir()
+	ctx := context.Background()
+
+	// Invalid defaults fail closed before creating any file.
+	badDefaults := defaultTestSettings()
+	badDefaults.PageTitle = ""
+	badPath := filepath.Join(tempDir, "invalid_defaults.db")
+	if _, err := Open(ctx, badPath, badDefaults); err == nil {
+		t.Fatal("Open with invalid defaults expected error, got nil")
+	}
+	if _, err := os.Stat(badPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Open created file on invalid defaults: %v", err)
+	}
+
+	// Reject symlinked -wal and -shm sidecar files.
+	for _, suffix := range []string{"-wal", "-shm"} {
+		dbPath := filepath.Join(tempDir, "sidecar"+suffix+".db")
+		sidecarLink := dbPath + suffix
+		target := filepath.Join(tempDir, "target"+suffix)
+		if err := os.Symlink(target, sidecarLink); err != nil {
+			t.Fatalf("Symlink(%s) failed: %v", suffix, err)
+		}
+		_, err := Open(ctx, dbPath, defaultTestSettings())
+		if err == nil || !strings.Contains(err.Error(), "the database path cannot use a symlink") {
+			t.Fatalf("Open with %s symlink err = %v, want symlink error", suffix, err)
+		}
+	}
+}
+
+func TestStoreUpdateKidPreservesAllowanceDay(t *testing.T) {
+	s, loc := newTestStore(t)
+	ctx := context.Background()
+
+	jan31 := time.Date(2025, time.January, 31, 0, 0, 0, 0, loc)
+	kid, err := s.CreateKid(ctx, "MonthEnd", 0, 500, jan31, "admin", 0, 0, jan31)
+	if err != nil {
+		t.Fatalf("CreateKid failed: %v", err)
+	}
+	if kid.AllowanceDay != 31 {
+		t.Fatalf("initial AllowanceDay = %d, want 31", kid.AllowanceDay)
+	}
+
+	// Apply the February 28 clamped payout.
+	mar1 := time.Date(2025, time.March, 1, 12, 0, 0, 0, loc)
+	if err := s.ApplyAllowance(ctx, mar1); err != nil {
+		t.Fatalf("ApplyAllowance March 1 failed: %v", err)
+	}
+	kids, err := s.ListKids(ctx, loc)
+	if err != nil {
+		t.Fatalf("ListKids after February payout failed: %v", err)
+	}
+	if len(kids) != 1 {
+		t.Fatalf("len(kids) = %d, want 1", len(kids))
+	}
+	if gotDate := kids[0].LastAllowance.In(loc).Format("2006-01-02"); gotDate != "2025-02-28" {
+		t.Fatalf("LastAllowance = %s, want 2025-02-28", gotDate)
+	}
+	if kids[0].AllowanceDay != 31 || kids[0].Balance != 500 {
+		t.Fatalf("after February payout got AllowanceDay=%d Balance=%d, want 31 and 500", kids[0].AllowanceDay, kids[0].Balance)
+	}
+
+	// Edit name, allowance, and birthday while keeping lastAllowance on 2025-02-28.
+	feb28 := time.Date(2025, time.February, 28, 0, 0, 0, 0, loc)
+	if err := s.UpdateKid(ctx, kid.ID, "MonthEndEdited", 600, feb28, 6, 15, mar1); err != nil {
+		t.Fatalf("UpdateKid keeping lastAllowance failed: %v", err)
+	}
+	kids, err = s.ListKids(ctx, loc)
+	if err != nil {
+		t.Fatalf("ListKids after UpdateKid failed: %v", err)
+	}
+	if kids[0].Name != "MonthEndEdited" || kids[0].Allowance != 600 || kids[0].AllowanceDay != 31 {
+		t.Fatalf("after UpdateKid got %+v, want Name=MonthEndEdited Allowance=600 AllowanceDay=31", kids[0])
+	}
+
+	// March 30 must not trigger a payout because the anchor day remains 31.
+	mar30 := time.Date(2025, time.March, 30, 12, 0, 0, 0, loc)
+	if err := s.ApplyAllowance(ctx, mar30); err != nil {
+		t.Fatalf("ApplyAllowance March 30 failed: %v", err)
+	}
+	kids, err = s.ListKids(ctx, loc)
+	if err != nil {
+		t.Fatalf("ListKids after March 30 failed: %v", err)
+	}
+	if kids[0].Balance != 500 || kids[0].LastAllowance.In(loc).Format("2006-01-02") != "2025-02-28" {
+		t.Fatalf("unexpected early payout on March 30: %+v", kids[0])
+	}
+
+	// March 31 triggers the payout and keeps AllowanceDay at 31.
+	mar31 := time.Date(2025, time.March, 31, 12, 0, 0, 0, loc)
+	if err := s.ApplyAllowance(ctx, mar31); err != nil {
+		t.Fatalf("ApplyAllowance March 31 failed: %v", err)
+	}
+	kids, err = s.ListKids(ctx, loc)
+	if err != nil {
+		t.Fatalf("ListKids after March 31 failed: %v", err)
+	}
+	if gotDate := kids[0].LastAllowance.In(loc).Format("2006-01-02"); gotDate != "2025-03-31" {
+		t.Fatalf("LastAllowance = %s, want 2025-03-31", gotDate)
+	}
+	if kids[0].AllowanceDay != 31 || kids[0].Balance != 1100 {
+		t.Fatalf("after March 31 payout got AllowanceDay=%d Balance=%d, want 31 and 1100", kids[0].AllowanceDay, kids[0].Balance)
+	}
+
+	// Changing lastAllowance to a different date updates AllowanceDay.
+	mar15 := time.Date(2025, time.March, 15, 0, 0, 0, 0, loc)
+	if err := s.UpdateKid(ctx, kid.ID, "MonthEndEdited", 600, mar15, 6, 15, mar31); err != nil {
+		t.Fatalf("UpdateKid changing lastAllowance failed: %v", err)
+	}
+	kids, err = s.ListKids(ctx, loc)
+	if err != nil {
+		t.Fatalf("ListKids after changing lastAllowance failed: %v", err)
+	}
+	if gotDate := kids[0].LastAllowance.In(loc).Format("2006-01-02"); gotDate != "2025-03-15" {
+		t.Fatalf("LastAllowance = %s, want 2025-03-15", gotDate)
+	}
+	if kids[0].AllowanceDay != 15 {
+		t.Fatalf("AllowanceDay after date change = %d, want 15", kids[0].AllowanceDay)
+	}
+}
+
+func TestStoreLegacyAllowanceDayUpgrade(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "legacy_allowance_day.db")
+	ctx := context.Background()
+
+	rawDB, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open failed: %v", err)
+	}
+	legacySchema := `
+	CREATE TABLE kids (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		balance INTEGER NOT NULL,
+		allowance INTEGER NOT NULL,
+		lastAllowance DATETIME NOT NULL,
+		birthday_month INTEGER NOT NULL DEFAULT 0,
+		birthday_day INTEGER NOT NULL DEFAULT 0,
+		last_birthday_year INTEGER NOT NULL DEFAULT 0
+	);
+	INSERT INTO kids (name, balance, allowance, lastAllowance)
+	VALUES ('LegacyMonthEnd', 0, 500, '2025-01-31T00:00:00+01:00');`
+	if _, err := rawDB.ExecContext(ctx, legacySchema); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy database failed: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw database failed: %v", err)
+	}
+
+	// Open runs the ALTER TABLE migration and sets allowance_day = 0 on legacy rows.
+	s, err := Open(ctx, dbPath, defaultTestSettings())
+	if err != nil {
+		t.Fatalf("Open legacy database failed: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	var migratedAllowanceDay int
+	if err := s.db.QueryRowContext(ctx, `SELECT allowance_day FROM kids WHERE name = 'LegacyMonthEnd';`).Scan(&migratedAllowanceDay); err != nil {
+		t.Fatalf("query migrated allowance_day failed: %v", err)
+	}
+	if migratedAllowanceDay != 0 {
+		t.Fatalf("migrated allowance_day = %d, want 0", migratedAllowanceDay)
+	}
+
+	loc, err := time.LoadLocation("Europe/Zurich")
+	if err != nil {
+		t.Fatalf("LoadLocation failed: %v", err)
+	}
+
+	steps := []struct {
+		now         time.Time
+		wantDate    string
+		wantBalance int64
+	}{
+		{now: time.Date(2025, time.March, 5, 12, 0, 0, 0, loc), wantDate: "2025-02-28", wantBalance: 500},
+		{now: time.Date(2025, time.March, 30, 12, 0, 0, 0, loc), wantDate: "2025-02-28", wantBalance: 500},
+		{now: time.Date(2025, time.March, 31, 12, 0, 0, 0, loc), wantDate: "2025-03-31", wantBalance: 1000},
+		{now: time.Date(2025, time.April, 30, 12, 0, 0, 0, loc), wantDate: "2025-04-30", wantBalance: 1500},
+		{now: time.Date(2025, time.May, 31, 12, 0, 0, 0, loc), wantDate: "2025-05-31", wantBalance: 2000},
+	}
+
+	for _, step := range steps {
+		homeData, err := s.LoadHomeData(ctx, 20, step.now)
+		if err != nil {
+			t.Fatalf("LoadHomeData(%v) failed: %v", step.now, err)
+		}
+		if len(homeData.Kids) != 1 {
+			t.Fatalf("len(Kids) = %d, want 1", len(homeData.Kids))
+		}
+		got := homeData.Kids[0]
+		if gotDate := got.LastAllowance.In(loc).Format("2006-01-02"); gotDate != step.wantDate {
+			t.Fatalf("at %v LastAllowance = %s, want %s", step.now, gotDate, step.wantDate)
+		}
+		if got.AllowanceDay != 31 {
+			t.Fatalf("at %v AllowanceDay = %d, want 31", step.now, got.AllowanceDay)
+		}
+		if got.Balance != step.wantBalance {
+			t.Fatalf("at %v Balance = %d, want %d", step.now, got.Balance, step.wantBalance)
+		}
+	}
+
+	var persistedAllowanceDay int
+	if err := s.db.QueryRowContext(ctx, `SELECT allowance_day FROM kids WHERE name = 'LegacyMonthEnd';`).Scan(&persistedAllowanceDay); err != nil {
+		t.Fatalf("query persisted allowance_day failed: %v", err)
+	}
+	if persistedAllowanceDay != 31 {
+		t.Fatalf("persisted allowance_day in SQLite = %d, want 31", persistedAllowanceDay)
 	}
 }

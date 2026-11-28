@@ -16,25 +16,21 @@
       </div>
       {{end}}
 
-      {{if .CreatedUsername}}
-      <div class="banner banner-success" role="status">
-        The server created the administrator account <strong>{{.CreatedUsername}}</strong>.
-      </div>
-      <p class="setup-continue">
-        <a href="/admin">Continue to Administration</a>
-      </p>
-      {{else}}
       <p>No administrator account exists. Create the initial administrator account.</p>
       <form action="/admin/setup" method="post">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <div class="form-group">
           <label for="username">Username</label>
-          <input type="text" id="username" name="username" value="{{.Username}}" autocomplete="username" required autofocus>
-          <p class="help-text">Match the username supplied by your authentication proxy.</p>
+          {{if .LockedUsername}}
+          <input type="text" id="username" name="username" value="{{.LockedUsername}}" maxlength="128" autocomplete="username" readonly required>
+          <p class="help-text">Your proxy or Tailscale account will become the first administrator.</p>
+          {{else}}
+          <input type="text" id="username" name="username" value="{{.Username}}" maxlength="128" autocomplete="username" required autofocus>
+          <p class="help-text">Match the username that your authentication proxy sends.</p>
+          {{end}}
         </div>
         <button type="submit" class="btn-primary">Create Administrator</button>
       </form>
-      {{end}}
     </main>
   </div>
 </body>

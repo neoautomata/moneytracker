@@ -5,9 +5,19 @@
   <title>Authentication Complete</title>
 </head>
 <body>
-  <script>
+  <p>Authentication succeeded. You can close this tab.</p>
+  <script nonce="{{.CSPNonce}}">
     if (window.opener) {
       window.opener.postMessage("auth_complete", window.location.origin);
+    }
+    if (typeof BroadcastChannel === "function") {
+      try {
+        const channel = new BroadcastChannel("moneytracker_auth");
+        channel.postMessage("auth_complete");
+        channel.close();
+      } catch (err) {
+        // Ignore channel restrictions in private browsing modes.
+      }
     }
     window.close();
   </script>
