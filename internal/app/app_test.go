@@ -2387,3 +2387,104 @@ func TestAppRunTrustedProxyTagsEndToEnd(t *testing.T) {
 		t.Errorf("stderr unexpectedly logged empty trusted proxy tsnet info message:\n%s", logs)
 	}
 }
+
+func TestVersionFlagAndWebFooter(t *testing.T) {
+	t.Run("version flag prints embedded version", func(t *testing.T) {
+		var stdout, stderr syncBuffer
+		err := runWithVersion(
+			context.Background(),
+			[]string{"--version"},
+			emptyLookupEnv,
+			&stdout,
+			&stderr,
+			nil,
+			time.Now,
+			time.Hour,
+			"2026.12.20_1326-abc1234",
+		)
+		if err != nil {
+			t.Fatalf("runWithVersion(--version) error = %v, want nil", err)
+		}
+		if got := stdout.String(); got != "2026.12.20_1326-abc1234\n" {
+			t.Fatalf("stdout = %q, want %q", got, "2026.12.20_1326-abc1234\n")
+		}
+		if stderr.String() != "" {
+			t.Errorf("stderr = %q, want empty", stderr.String())
+		}
+	})
+
+	t.Run("version flag prints unknown when version is empty", func(t *testing.T) {
+		var stdout, stderr syncBuffer
+		err := runWithVersion(
+			context.Background(),
+			[]string{"--version"},
+			emptyLookupEnv,
+			&stdout,
+			&stderr,
+			nil,
+			time.Now,
+			time.Hour,
+			"",
+		)
+		if err != nil {
+			t.Fatalf("runWithVersion(--version) error = %v, want nil", err)
+		}
+		if got := stdout.String(); got != "unknown\n" {
+			t.Fatalf("stdout = %q, want %q", got, "unknown\n")
+		}
+	})
+
+	t.Run("web interface displays injected version in footer", func(t *testing.T) {
+		tempDir := t.TempDir()
+		dbPath := filepath.Join(tempDir, "version_footer.db")
+		addrChan := make(chan string, 1)
+		factory := &testListenerFactory{addrChan: addrChan}
+
+		runCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var stdout, stderr syncBuffer
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- runWithVersion(
+				runCtx,
+				[]string{"--db_path", dbPath},
+				emptyLookupEnv,
+				&stdout,
+				&stderr,
+				factory,
+				time.Now,
+				time.Hour,
+				"2026.12.20_1326-deadbee",
+			)
+		}()
+
+		var addr string
+		select {
+		case addr = <-addrChan:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for listener address")
+		}
+
+		resp, err := http.Get(fmt.Sprintf("http://%s/", addr))
+		if err != nil {
+			t.Fatalf("GET / failed: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		closeBody(t, resp.Body)
+		if err != nil {
+			t.Fatalf("read GET / body failed: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+		}
+		if !strings.Contains(string(body), `<footer class="page-footer">Version 2026.12.20_1326-deadbee</footer>`) {
+			t.Errorf("GET / body missing version footer:\n%s", string(body))
+		}
+
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Fatalf("runWithVersion returned error: %v", err)
+		}
+	})
+}

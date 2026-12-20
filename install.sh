@@ -151,10 +151,20 @@ fi
 
 BUILD_DIR="$(mktemp -d)"
 
-echo "The installer builds moneytracker."
+BUILD_TIMESTAMP="$(date -u +%Y.%m.%d_%H%M)"
+BUILD_VERSION="${BUILD_TIMESTAMP}"
+if command -v git >/dev/null 2>&1; then
+  COMMIT_HASH="$(git -C "${SCRIPT_DIR}" rev-parse --short=7 HEAD 2>/dev/null || true)"
+  if [[ "${COMMIT_HASH}" =~ ^[0-9a-fA-F]{7,}$ ]]; then
+    COMMIT_HASH="$(printf '%s' "${COMMIT_HASH}" | tr '[:upper:]' '[:lower:]')"
+    BUILD_VERSION="${BUILD_TIMESTAMP}-${COMMIT_HASH}"
+  fi
+fi
+
+echo "The installer builds moneytracker (${BUILD_VERSION})."
 (
   cd "${SCRIPT_DIR}"
-  GOEXPERIMENT=nojsonv2 CGO_ENABLED=1 go build -trimpath -o "${BUILD_DIR}/moneytracker" ./cmd/moneytracker
+  GOEXPERIMENT=nojsonv2 CGO_ENABLED=1 go build -trimpath -ldflags "-X github.com/neoautomata/moneytracker/internal/version.buildVersion=${BUILD_VERSION}" -o "${BUILD_DIR}/moneytracker" ./cmd/moneytracker
 )
 
 while [[ "${PREFIX}" != "/" && "${PREFIX}" == */ ]]; do

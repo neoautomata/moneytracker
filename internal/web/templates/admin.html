@@ -233,6 +233,9 @@
         </details>
       </section>
     </main>
+    {{if .Version}}
+    <footer class="page-footer">Version {{.Version}}</footer>
+    {{end}}
   </div>
 
   <dialog id="confirmDialog" class="confirm-dialog" aria-labelledby="confirmDialogTitle" aria-describedby="confirmDialogBody">

@@ -112,6 +112,7 @@ type pageData struct {
 	NoteValue        string
 	AdjustValues     map[int64]string
 	AdjustCurrencies map[int64]string
+	Version          string
 }
 
 type setupPageData struct {
@@ -120,6 +121,7 @@ type setupPageData struct {
 	LockedUsername string
 	Username       string
 	ErrorMessage   string
+	Version        string
 }
 
 type authCheckPageData struct {
@@ -173,6 +175,7 @@ type adminPageData struct {
 	StatusMessage string
 	ErrorMessage  string
 	CSRFToken     string
+	Version       string
 }
 
 type adminKidItem struct {
@@ -198,12 +201,13 @@ type webServer struct {
 	nowFunc        func() time.Time
 	logger         *log.Logger
 	rates          RateProvider
+	version        string
 	adminMux       *http.ServeMux
 	adminHandler   http.Handler
 }
 
 // NewHandler constructs an HTTP handler with registered application routes.
-func NewHandler(ds DataStore, authHeader string, trustedProxies []netip.Prefix, nowFunc func() time.Time, logger *log.Logger, rates RateProvider) http.Handler {
+func NewHandler(ds DataStore, authHeader string, trustedProxies []netip.Prefix, nowFunc func() time.Time, logger *log.Logger, rates RateProvider, appVersion string) http.Handler {
 	if nowFunc == nil {
 		nowFunc = time.Now
 	}
@@ -217,6 +221,7 @@ func NewHandler(ds DataStore, authHeader string, trustedProxies []netip.Prefix, 
 		nowFunc:        nowFunc,
 		logger:         logger,
 		rates:          rates,
+		version:        strings.TrimSpace(appVersion),
 		adminMux:       http.NewServeMux(),
 	}
 
@@ -347,6 +352,7 @@ func (ws *webServer) renderHome(w http.ResponseWriter, r *http.Request, statusCo
 		NoteValue:        noteVal,
 		AdjustValues:     adjustVals,
 		AdjustCurrencies: adjustCurrencies,
+		Version:          ws.version,
 	}
 
 	var buf bytes.Buffer
@@ -839,6 +845,7 @@ func (ws *webServer) renderSetup(w http.ResponseWriter, r *http.Request, statusC
 		LockedUsername: lockedUsername,
 		Username:       username,
 		ErrorMessage:   errMsg,
+		Version:        ws.version,
 	}
 
 	var buf bytes.Buffer
@@ -1011,6 +1018,7 @@ func (ws *webServer) renderAdminDashboard(w http.ResponseWriter, r *http.Request
 		StatusMessage: statusMsg,
 		ErrorMessage:  errMsg,
 		CSRFToken:     csrfToken,
+		Version:       ws.version,
 	}
 
 	var buf bytes.Buffer

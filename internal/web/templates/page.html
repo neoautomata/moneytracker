@@ -149,6 +149,9 @@
         {{end}}
       </section>
     </main>
+    {{if .Version}}
+    <footer class="page-footer">Version {{.Version}}</footer>
+    {{end}}
   </div>
 
   <script nonce="{{.CSPNonce}}">

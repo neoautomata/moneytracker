@@ -22,6 +22,7 @@ The server provides a web interface and HTTP endpoints from a single Go binary.
 - `internal/model`: Defines domain types and check rules for accounts, notes, and settings.
 - `internal/money`: Parses, formats, and adds 64-bit integer values for minor currency units.
 - `internal/store`: Manages SQLite permissions, schema setup, persistence, and allowance payouts.
+- `internal/version`: Resolves and formats the embedded build version from `-ldflags` or Go VCS build metadata.
 - `internal/web`: Serves HTTP routes, embedded HTML templates, and response security headers.
 - `install.sh`: Checks prerequisites, runs tests, and installs the binary atomically.
 
@@ -72,6 +73,9 @@ Run `./install.sh` to check prerequisites, run the race-enabled test suite, and 
 ```
 
 The installer builds into a temporary directory, copies the binary to a temporary file inside `<prefix>/bin`, sets mode `0755`, and replaces `moneytracker` atomically.
+The build embeds a UTC version string in `YYYY.MM.DD_HHMM-<commit_hash>` format, or `YYYY.MM.DD_HHMM` when no commit hash exists.
+Manual `go build` runs from a Git checkout embed the commit timestamp and hash automatically from Go VCS build metadata.
+Check the embedded version with `moneytracker --version` or in the footer of the web interface.
 
 Installer options:
 
@@ -158,32 +162,33 @@ The server reads configuration in strict precedence order:
 1. `MONEYTRACKER_*` environment variables (including explicit empty values such as `MONEYTRACKER_SOURCE_CURRENCIES=""`) override defaults.
 1. Built-in defaults apply when neither a flag nor an environment variable sets the option.
 
-| Command Flag | Environment Variable | Default Value | Description |
-|---|---|---|---|
-| `--db_path` | `MONEYTRACKER_DB_PATH` | Required | Path to the SQLite database file |
-| `--listen_mode` | `MONEYTRACKER_LISTEN_MODE` | `tcp` (`tsnet` if `--tailscale_dir` has a value) | Listen mode (`tcp` or `tsnet`) |
-| `--listen_addr` | `MONEYTRACKER_LISTEN_ADDR` | `127.0.0.1:8080` (`tcp`), `:80` (`tsnet`) | Network address in `host:port` format |
-| `--tailscale_dir` | `MONEYTRACKER_TAILSCALE_DIR` | Empty | State directory for the Tailscale node (required for `tsnet`) |
-| `--tailscale_hostname` | `MONEYTRACKER_TAILSCALE_HOSTNAME` | `mt` | Tailscale node hostname (1 to 63 ASCII letters, digits, or internal hyphens) |
-| `--auth_header` | `MONEYTRACKER_AUTH_HEADER` | `X-Webauth-User` | HTTP authentication header from trusted proxies |
-| `--trusted_proxies` | `MONEYTRACKER_TRUSTED_PROXIES` | Empty | Comma-separated list of trusted proxy IPs or CIDRs |
-| `--trusted_proxy_tags` | `MONEYTRACKER_TRUSTED_PROXY_TAGS` | Empty | Comma-separated Tailscale tags for trusted proxies (`tsnet` mode only, for example `tag:proxy` or `tag:proxy,tag:ingress`) |
-| `--timezone` | `MONEYTRACKER_TIMEZONE` | `Europe/Zurich` | IANA timezone for display and scheduling |
-| `--currency` | `MONEYTRACKER_CURRENCY` | `CHF` | Currency label (ISO 4217 code, 3 uppercase letters, required with source currencies) |
-| `--source_currencies` | `MONEYTRACKER_SOURCE_CURRENCIES` | `USD` if `--currency` uses an ISO 4217 code (3 uppercase letters), else empty | Comma-separated codes for source currencies (ISO 4217, max 20) |
-| `--fx_api_url` | `MONEYTRACKER_FX_API_URL` | `https://api.frankfurter.dev/v1/latest` | URL of the exchange rate API (`http` or `https`, no credentials, query, or fragment) |
-| `--fx_cache_ttl` | `MONEYTRACKER_FX_CACHE_TTL` | `1h` | Cache lifetime for fetched exchange rates (`1s` to `168h`) |
-| `--page_title` | `MONEYTRACKER_PAGE_TITLE` | `Money Tracker` | Title for the web page (max 128 bytes) |
-| `--default_note_count` | `MONEYTRACKER_DEFAULT_NOTE_COUNT` | `20` | Default number of notes to display (at least `1`) |
-| `--max_note_count` | `MONEYTRACKER_MAX_NOTE_COUNT` | `500` | Maximum notes that a query permits (`default_note_count` to `10000`) |
-| `--allowance_author` | `MONEYTRACKER_ALLOWANCE_AUTHOR` | `system` | Author name for automated allowance notes (max 128 bytes) |
-| `--birthday_increment` | `MONEYTRACKER_BIRTHDAY_INCREMENT` | `0.00` | Birthday allowance increment (zero or positive) |
-| `--add_user` | `MONEYTRACKER_ADD_USER` | Empty | Optional username to create on start |
-| `--add_admin` | `MONEYTRACKER_ADD_ADMIN` | Empty | Optional administrator username to create or promote on start |
-| `--read_timeout` | `MONEYTRACKER_READ_TIMEOUT` | `15s` | Maximum duration to read HTTP requests (`100ms` to `1h`) |
-| `--write_timeout` | `MONEYTRACKER_WRITE_TIMEOUT` | `15s` | Maximum duration to write HTTP responses (`100ms` to `1h`) |
-| `--shutdown_timeout` | `MONEYTRACKER_SHUTDOWN_TIMEOUT` | `10s` | Maximum duration for a graceful stop (`100ms` to `1h`) |
-| `--v` | `MONEYTRACKER_VERBOSE` | `0` | Logging verbosity level (`0`, `1`, or `2`) |
+| Command Flag           | Environment Variable              | Default Value                                                                 | Description                                                                                                                |
+| ---------------------- | --------------------------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `--db_path`            | `MONEYTRACKER_DB_PATH`            | Required                                                                      | Path to the SQLite database file                                                                                           |
+| `--listen_mode`        | `MONEYTRACKER_LISTEN_MODE`        | `tcp` (`tsnet` if `--tailscale_dir` has a value)                              | Listen mode (`tcp` or `tsnet`)                                                                                             |
+| `--listen_addr`        | `MONEYTRACKER_LISTEN_ADDR`        | `127.0.0.1:8080` (`tcp`), `:80` (`tsnet`)                                     | Network address in `host:port` format                                                                                      |
+| `--tailscale_dir`      | `MONEYTRACKER_TAILSCALE_DIR`      | Empty                                                                         | State directory for the Tailscale node (required for `tsnet`)                                                              |
+| `--tailscale_hostname` | `MONEYTRACKER_TAILSCALE_HOSTNAME` | `mt`                                                                          | Tailscale node hostname (1 to 63 ASCII letters, digits, or internal hyphens)                                               |
+| `--auth_header`        | `MONEYTRACKER_AUTH_HEADER`        | `X-Webauth-User`                                                              | HTTP authentication header from trusted proxies                                                                            |
+| `--trusted_proxies`    | `MONEYTRACKER_TRUSTED_PROXIES`    | Empty                                                                         | Comma-separated list of trusted proxy IPs or CIDRs                                                                         |
+| `--trusted_proxy_tags` | `MONEYTRACKER_TRUSTED_PROXY_TAGS` | Empty                                                                         | Comma-separated Tailscale tags for trusted proxies (`tsnet` mode only, for example `tag:proxy` or `tag:proxy,tag:ingress`) |
+| `--timezone`           | `MONEYTRACKER_TIMEZONE`           | `Europe/Zurich`                                                               | IANA timezone for display and scheduling                                                                                   |
+| `--currency`           | `MONEYTRACKER_CURRENCY`           | `CHF`                                                                         | Currency label (ISO 4217 code, 3 uppercase letters, required with source currencies)                                       |
+| `--source_currencies`  | `MONEYTRACKER_SOURCE_CURRENCIES`  | `USD` if `--currency` uses an ISO 4217 code (3 uppercase letters), else empty | Comma-separated codes for source currencies (ISO 4217, max 20)                                                             |
+| `--fx_api_url`         | `MONEYTRACKER_FX_API_URL`         | `https://api.frankfurter.dev/v1/latest`                                       | URL of the exchange rate API (`http` or `https`, no credentials, query, or fragment)                                       |
+| `--fx_cache_ttl`       | `MONEYTRACKER_FX_CACHE_TTL`       | `1h`                                                                          | Cache lifetime for fetched exchange rates (`1s` to `168h`)                                                                 |
+| `--page_title`         | `MONEYTRACKER_PAGE_TITLE`         | `Money Tracker`                                                               | Title for the web page (max 128 bytes)                                                                                     |
+| `--default_note_count` | `MONEYTRACKER_DEFAULT_NOTE_COUNT` | `20`                                                                          | Default number of notes to display (at least `1`)                                                                          |
+| `--max_note_count`     | `MONEYTRACKER_MAX_NOTE_COUNT`     | `500`                                                                         | Maximum notes that a query permits (`default_note_count` to `10000`)                                                       |
+| `--allowance_author`   | `MONEYTRACKER_ALLOWANCE_AUTHOR`   | `system`                                                                      | Author name for automated allowance notes (max 128 bytes)                                                                  |
+| `--birthday_increment` | `MONEYTRACKER_BIRTHDAY_INCREMENT` | `0.00`                                                                        | Birthday allowance increment (zero or positive)                                                                            |
+| `--add_user`           | `MONEYTRACKER_ADD_USER`           | Empty                                                                         | Optional username to create on start                                                                                       |
+| `--add_admin`          | `MONEYTRACKER_ADD_ADMIN`          | Empty                                                                         | Optional administrator username to create or promote on start                                                              |
+| `--read_timeout`       | `MONEYTRACKER_READ_TIMEOUT`       | `15s`                                                                         | Maximum duration to read HTTP requests (`100ms` to `1h`)                                                                   |
+| `--write_timeout`      | `MONEYTRACKER_WRITE_TIMEOUT`      | `15s`                                                                         | Maximum duration to write HTTP responses (`100ms` to `1h`)                                                                 |
+| `--shutdown_timeout`   | `MONEYTRACKER_SHUTDOWN_TIMEOUT`   | `10s`                                                                         | Maximum duration for a graceful stop (`100ms` to `1h`)                                                                     |
+| `--v`                  | `MONEYTRACKER_VERBOSE`            | `0`                                                                           | Logging verbosity level (`0`, `1`, or `2`)                                                                                 |
+| `--version`            | None                              | `false`                                                                       | Display the embedded build version and exit                                                                                |
 
 > [!NOTE]
 > Eight flags seed initial settings on a new database via `INSERT OR IGNORE`: `--timezone`, `--currency`, `--source_currencies`, `--page_title`, `--default_note_count`, `--max_note_count`, `--allowance_author`, and `--birthday_increment`.
@@ -203,23 +208,23 @@ The server reads configuration in strict precedence order:
 
 ## HTTP Endpoints and Administration
 
-| Method and Route | Access | Behavior |
-|---|---|---|
-| `GET /` | Public | Displays balances, child accounts, recent notes (`?note_count=N`), and the adjustment form. Triggers due allowance payouts and sets the CSRF cookie. |
-| `GET /rates` | Public | Returns cached exchange rates in JSON (`target`, `rates`, optional `errors`) for configured source currencies. |
-| `GET /update?check`, `HEAD /update?check` | User | Checks user authentication and returns HTTP 200 OK. Without `check`, returns HTTP 405 Method Not Allowed. |
-| `POST /update` | User + CSRF | Records balance adjustments (with optional currency conversion) and an audit note up to 4096 bytes. Redirects with HTTP 303 See Other. |
-| `GET /admin` | Administrator (or Setup) | Displays settings, child accounts, and users. Renders the setup form without changing state when zero administrators exist. |
-| `GET /admin/check`, `HEAD /admin/check` | Administrator | Checks administrator authentication and returns HTTP 200 OK. Returns HTTP 403 Forbidden while zero administrators exist. |
-| `GET /admin/setup`, `HEAD /admin/setup` | Setup only | Displays the first-administrator setup form without changing state. Returns HTTP 403 Forbidden once an administrator exists. |
-| `POST /admin/setup` | Setup + CSRF | Creates or promotes the first administrator, then permanently locks `/admin/setup` with HTTP 403 Forbidden. |
-| `POST /admin/settings` | Administrator + CSRF | Updates the eight settings stored in the database. |
-| `POST /admin/kids/create` | Administrator + CSRF | Creates a child account and logs an initial balance note when the initial balance is non-zero. |
-| `POST /admin/kids/update` | Administrator + CSRF | Updates a child account name, monthly allowance, last allowance date, and birthday. |
-| `POST /admin/kids/delete` | Administrator + CSRF | Deletes a child account. |
-| `POST /admin/users/create` | Administrator + CSRF | Creates a user account with optional administrator rights. |
-| `POST /admin/users/update` | Administrator + CSRF | Toggles administrator rights. Rejects demoting the last administrator with HTTP 409 Conflict. |
-| `POST /admin/users/delete` | Administrator + CSRF | Deletes a user account. Rejects deleting the last administrator with HTTP 409 Conflict. |
+| Method and Route                          | Access                   | Behavior                                                                                                                                             |
+| ----------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /`                                   | Public                   | Displays balances, child accounts, recent notes (`?note_count=N`), and the adjustment form. Triggers due allowance payouts and sets the CSRF cookie. |
+| `GET /rates`                              | Public                   | Returns cached exchange rates in JSON (`target`, `rates`, optional `errors`) for configured source currencies.                                       |
+| `GET /update?check`, `HEAD /update?check` | User                     | Checks user authentication and returns HTTP 200 OK. Without `check`, returns HTTP 405 Method Not Allowed.                                            |
+| `POST /update`                            | User + CSRF              | Records balance adjustments (with optional currency conversion) and an audit note up to 4096 bytes. Redirects with HTTP 303 See Other.               |
+| `GET /admin`                              | Administrator (or Setup) | Displays settings, child accounts, and users. Renders the setup form without changing state when zero administrators exist.                          |
+| `GET /admin/check`, `HEAD /admin/check`   | Administrator            | Checks administrator authentication and returns HTTP 200 OK. Returns HTTP 403 Forbidden while zero administrators exist.                             |
+| `GET /admin/setup`, `HEAD /admin/setup`   | Setup only               | Displays the first-administrator setup form without changing state. Returns HTTP 403 Forbidden once an administrator exists.                         |
+| `POST /admin/setup`                       | Setup + CSRF             | Creates or promotes the first administrator, then permanently locks `/admin/setup` with HTTP 403 Forbidden.                                          |
+| `POST /admin/settings`                    | Administrator + CSRF     | Updates the eight settings stored in the database.                                                                                                   |
+| `POST /admin/kids/create`                 | Administrator + CSRF     | Creates a child account and logs an initial balance note when the initial balance is non-zero.                                                       |
+| `POST /admin/kids/update`                 | Administrator + CSRF     | Updates a child account name, monthly allowance, last allowance date, and birthday.                                                                  |
+| `POST /admin/kids/delete`                 | Administrator + CSRF     | Deletes a child account.                                                                                                                             |
+| `POST /admin/users/create`                | Administrator + CSRF     | Creates a user account with optional administrator rights.                                                                                           |
+| `POST /admin/users/update`                | Administrator + CSRF     | Toggles administrator rights. Rejects demoting the last administrator with HTTP 409 Conflict.                                                        |
+| `POST /admin/users/delete`                | Administrator + CSRF     | Deletes a user account. Rejects deleting the last administrator with HTTP 409 Conflict.                                                              |
 
 ### Zero-Administrator Bootstrap
 

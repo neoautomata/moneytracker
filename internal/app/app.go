@@ -23,6 +23,7 @@ import (
 	"github.com/neoautomata/moneytracker/internal/fx"
 	"github.com/neoautomata/moneytracker/internal/model"
 	"github.com/neoautomata/moneytracker/internal/store"
+	"github.com/neoautomata/moneytracker/internal/version"
 	"github.com/neoautomata/moneytracker/internal/web"
 )
 
@@ -207,7 +208,7 @@ func newHTTPServer(cfg config.Config, handler http.Handler, logger *log.Logger, 
 
 // Run starts the server with default dependencies.
 func Run(ctx context.Context, args []string, lookupEnv func(string) (string, bool), stdout io.Writer, stderr io.Writer) error {
-	return runWithDeps(ctx, args, lookupEnv, stdout, stderr, defaultListenerFactory{}, time.Now, defaultTickInterval)
+	return runWithVersion(ctx, args, lookupEnv, stdout, stderr, defaultListenerFactory{}, time.Now, defaultTickInterval, version.Current())
 }
 
 func runWithDeps(
@@ -219,6 +220,20 @@ func runWithDeps(
 	factory listenerFactory,
 	nowFunc func() time.Time,
 	tickInterval time.Duration,
+) error {
+	return runWithVersion(ctx, args, lookupEnv, stdout, stderr, factory, nowFunc, tickInterval, version.Current())
+}
+
+func runWithVersion(
+	ctx context.Context,
+	args []string,
+	lookupEnv func(string) (string, bool),
+	stdout io.Writer,
+	stderr io.Writer,
+	factory listenerFactory,
+	nowFunc func() time.Time,
+	tickInterval time.Duration,
+	appVersion string,
 ) error {
 	if factory == nil {
 		factory = defaultListenerFactory{}
@@ -236,12 +251,20 @@ func runWithDeps(
 			_, _ = io.WriteString(stdout, config.Usage())
 			return nil
 		}
+		if errors.Is(err, config.ErrVersion) {
+			displayVersion := strings.TrimSpace(appVersion)
+			if displayVersion == "" {
+				displayVersion = "unknown"
+			}
+			_, _ = fmt.Fprintln(stdout, displayVersion)
+			return nil
+		}
 		_, _ = fmt.Fprintf(stderr, "The server detected a configuration error: %v\n", err)
 		return err
 	}
 
 	logger := log.New(stderr, "", log.LstdFlags)
-	if err := runServer(ctx, cfg, logger, factory, nowFunc, tickInterval); err != nil {
+	if err := runServer(ctx, cfg, logger, factory, nowFunc, tickInterval, appVersion); err != nil {
 		logger.Printf("The server stopped with an error: %v", err)
 		return err
 	}
@@ -256,6 +279,7 @@ func runServer(
 	factory listenerFactory,
 	nowFunc func() time.Time,
 	tickInterval time.Duration,
+	appVersion string,
 ) (retErr error) {
 	if cfg.Verbose > 0 {
 		logger.Printf("The server starts moneytracker with listen mode %s.", cfg.ListenMode)
@@ -366,7 +390,7 @@ func runServer(
 
 	fxClient := fx.NewClient(cfg.FXAPIURL, cfg.FXCacheTTL, nil, nowFunc)
 	handler := withPeerAuth(
-		web.NewHandler(st, cfg.AuthHeader, cfg.TrustedProxies, nowFunc, logger, fxClient),
+		web.NewHandler(st, cfg.AuthHeader, cfg.TrustedProxies, nowFunc, logger, fxClient, appVersion),
 		cfg.TrustedProxies,
 		bundle.peerAuth,
 	)

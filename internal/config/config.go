@@ -30,6 +30,8 @@ const (
 )
 
 var (
+	// ErrVersion indicates that the caller requested the build version.
+	ErrVersion = errors.New("version requested")
 	// errMissingDBPath indicates an empty database path.
 	errMissingDBPath = errors.New("specify a database path")
 	// errInvalidConfig indicates an invalid configuration value.
@@ -68,6 +70,7 @@ var flagSpecs = []flagSpec{
 	{name: "write_timeout", typeName: "duration", usage: "HTTP write timeout", note: "(default: 15s)"},
 	{name: "shutdown_timeout", typeName: "duration", usage: "Timeout duration for a graceful stop", note: "(default: 10s)"},
 	{name: "v", typeName: "int", usage: "Logging verbosity level from 0 to 2", note: "(default: 0)"},
+	{name: "version", typeName: "", usage: "Display the build version and exit"},
 }
 
 // forbiddenAuthHeaders blocks standard HTTP headers that must not supply proxy identity.
@@ -140,7 +143,12 @@ func Parse(args []string, lookupEnv func(string) (string, bool)) (Config, error)
 	fs.SetOutput(io.Discard)
 
 	flagPtrs := make(map[string]*string, len(flagSpecs))
+	var showVersion *bool
 	for _, spec := range flagSpecs {
+		if spec.name == "version" {
+			showVersion = fs.Bool(spec.name, false, spec.usage)
+			continue
+		}
 		flagPtrs[spec.name] = fs.String(spec.name, "", spec.usage)
 	}
 
@@ -149,6 +157,9 @@ func Parse(args []string, lookupEnv func(string) (string, bool)) (Config, error)
 	}
 	if fs.NArg() > 0 {
 		return Config{}, fmt.Errorf("%w: unexpected positional arguments: %q", errInvalidConfig, fs.Args())
+	}
+	if showVersion != nil && *showVersion {
+		return Config{}, ErrVersion
 	}
 
 	flagSet := make(map[string]bool)
@@ -397,7 +408,10 @@ func Usage() string {
 
 	maxLeft := 0
 	for _, spec := range flagSpecs {
-		leftLen := len("--") + len(spec.name) + 1 + len(spec.typeName)
+		leftLen := len("--") + len(spec.name)
+		if spec.typeName != "" {
+			leftLen += 1 + len(spec.typeName)
+		}
 		if leftLen > maxLeft {
 			maxLeft = leftLen
 		}
@@ -405,7 +419,10 @@ func Usage() string {
 
 	colWidth := maxLeft + 3
 	for _, spec := range flagSpecs {
-		left := "--" + spec.name + " " + spec.typeName
+		left := "--" + spec.name
+		if spec.typeName != "" {
+			left += " " + spec.typeName
+		}
 		b.WriteString("  ")
 		b.WriteString(left)
 		b.WriteString(strings.Repeat(" ", colWidth-len(left)))

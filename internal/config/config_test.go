@@ -1279,3 +1279,17 @@ func TestTrustedProxyTagsValidation(t *testing.T) {
 		t.Fatalf("parseTrustedProxyTags(\"\") = (%v, %v), want (nil, nil)", emptyTags, err)
 	}
 }
+
+func TestVersionFlag(t *testing.T) {
+	noEnv := func(string) (string, bool) { return "", false }
+
+	if _, err := Parse([]string{"--version"}, noEnv); !errors.Is(err, ErrVersion) {
+		t.Fatalf("Parse(--version) err = %v, want ErrVersion", err)
+	}
+	if _, err := Parse([]string{"--version", "extra"}, noEnv); !errors.Is(err, errInvalidConfig) {
+		t.Fatalf("Parse(--version extra) err = %v, want errInvalidConfig", err)
+	}
+	if !strings.Contains(Usage(), "--version") {
+		t.Errorf("Usage() missing --version flag:\n%s", Usage())
+	}
+}

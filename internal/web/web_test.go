@@ -223,13 +223,13 @@ var testTrustedProxies = []netip.Prefix{
 }
 
 func newTestHandler(ds DataStore, authHeader string, trustedProxies []netip.Prefix) http.Handler {
-	return NewHandler(ds, authHeader, trustedProxies, nil, nil, nil)
+	return NewHandler(ds, authHeader, trustedProxies, nil, nil, nil, "")
 }
 
 func newTestWeb(ms *mockStore) http.Handler {
 	return NewHandler(ms, "X-Webauth-User", testTrustedProxies, func() time.Time {
 		return time.Date(2026, time.April, 1, 12, 0, 0, 0, time.UTC)
-	}, log.New(&bytes.Buffer{}, "", 0), nil)
+	}, log.New(&bytes.Buffer{}, "", 0), nil, "")
 }
 
 // postAdminForm sends a POST form as an authenticated administrator with a CSRF token.
@@ -1260,7 +1260,7 @@ func TestRealSQLiteBirthdayAllowanceIntegration(t *testing.T) {
 		return simulatedTime
 	}
 
-	handler := NewHandler(st, "X-Webauth-User", testTrustedProxies, nowFunc, nil, nil)
+	handler := NewHandler(st, "X-Webauth-User", testTrustedProxies, nowFunc, nil, nil, "")
 	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 	// 1. Update settings with a birthday allowance increment.
@@ -1985,7 +1985,7 @@ func TestVerifiedProxyZeroAdminSetupFlow(t *testing.T) {
 	}
 
 	var logBuf bytes.Buffer
-	handler := NewHandler(st, "X-Webauth-User", []netip.Prefix{trustedPrefix}, nil, log.New(&logBuf, "", 0), nil)
+	handler := NewHandler(st, "X-Webauth-User", []netip.Prefix{trustedPrefix}, nil, log.New(&logBuf, "", 0), nil, "")
 
 	// GET /admin must never mutate the database. It renders setup with a locked username.
 	req := httptest.NewRequest(http.MethodGet, "/admin", nil)
@@ -2674,7 +2674,7 @@ func TestAdminKidsDSTSpringForward(t *testing.T) {
 			currentNow := tc.checkNow
 			handler := NewHandler(st, "X-Webauth-User", testTrustedProxies, func() time.Time {
 				return currentNow
-			}, log.New(&bytes.Buffer{}, "", 0), nil)
+			}, log.New(&bytes.Buffer{}, "", 0), nil, "")
 
 			token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 			form := url.Values{
@@ -2754,7 +2754,7 @@ func TestAdminKidsDSTSpringForward(t *testing.T) {
 			t.Fatalf("CreateKid failed: %v", err)
 		}
 
-		handler := NewHandler(st, "X-Webauth-User", testTrustedProxies, func() time.Time { return now }, log.New(&bytes.Buffer{}, "", 0), nil)
+		handler := NewHandler(st, "X-Webauth-User", testTrustedProxies, func() time.Time { return now }, log.New(&bytes.Buffer{}, "", 0), nil, "")
 		token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 		form := url.Values{
 			"csrf_token":     {token},
@@ -2886,7 +2886,7 @@ func TestRatesEndpoint(t *testing.T) {
 		},
 	}
 
-	handler := NewHandler(ms, "X-Webauth-User", nil, nil, log.New(&bytes.Buffer{}, "", 0), provider)
+	handler := NewHandler(ms, "X-Webauth-User", nil, nil, log.New(&bytes.Buffer{}, "", 0), provider, "")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/rates", nil))
 
@@ -2949,7 +2949,7 @@ func TestUpdatePostCurrencyConversionAndAuditNote(t *testing.T) {
 
 	handler := NewHandler(ms, "X-Webauth-User", testTrustedProxies, func() time.Time {
 		return time.Date(2026, time.November, 26, 12, 0, 0, 0, time.UTC)
-	}, log.New(&bytes.Buffer{}, "", 0), provider)
+	}, log.New(&bytes.Buffer{}, "", 0), provider, "")
 
 	token := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -3108,7 +3108,7 @@ func TestRealServerHeadRequests(t *testing.T) {
 	}
 
 	var serverLogBuf bytes.Buffer
-	handler := NewHandler(ms, "X-Webauth-User", testTrustedProxies, nil, log.New(&serverLogBuf, "", 0), nil)
+	handler := NewHandler(ms, "X-Webauth-User", testTrustedProxies, nil, log.New(&serverLogBuf, "", 0), nil, "")
 	srv := httptest.NewUnstartedServer(handler)
 	srv.Config.ErrorLog = log.New(&serverLogBuf, "", 0)
 	srv.Start()
@@ -3347,7 +3347,7 @@ func TestUpdatePostRoundingZeroZeroAmountAndValidation(t *testing.T) {
 		}
 		h := NewHandler(ms, "X-Webauth-User", testTrustedProxies, func() time.Time {
 			return time.Date(2026, time.November, 26, 12, 0, 0, 0, time.UTC)
-		}, log.New(&bytes.Buffer{}, "", 0), provider)
+		}, log.New(&bytes.Buffer{}, "", 0), provider, "")
 		return ms, provider, h
 	}
 
@@ -3604,7 +3604,7 @@ func TestHomeAllowanceWarningBanner(t *testing.T) {
 				AllowanceError:     errors.New("kid overflow"),
 			},
 		}
-		handler := NewHandler(ms, "X-Webauth-User", testTrustedProxies, nil, log.New(&logBuf, "", 0), nil)
+		handler := NewHandler(ms, "X-Webauth-User", testTrustedProxies, nil, log.New(&logBuf, "", 0), nil, "")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 
@@ -3647,7 +3647,7 @@ func TestHomeAllowanceWarningBanner(t *testing.T) {
 
 		var logBuf bytes.Buffer
 		feb1 := time.Date(2026, time.February, 1, 12, 0, 0, 0, time.UTC)
-		handler := NewHandler(st, "X-Webauth-User", testTrustedProxies, func() time.Time { return feb1 }, log.New(&logBuf, "", 0), nil)
+		handler := NewHandler(st, "X-Webauth-User", testTrustedProxies, func() time.Time { return feb1 }, log.New(&logBuf, "", 0), nil, "")
 
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
@@ -3815,4 +3815,102 @@ func TestTrustedProxyContextWithPeerAuthRequired(t *testing.T) {
 	if len(kids) != 1 || kids[0].Balance != 1250 {
 		t.Fatalf("kids after POST /update = %+v, want Alice with balance 1250", kids)
 	}
+}
+
+func TestVersionFooterRendering(t *testing.T) {
+	baseSettings := model.Settings{
+		PageTitle:        "Money Tracker",
+		Currency:         "CHF",
+		Timezone:         "Europe/Zurich",
+		DefaultNoteCount: 20,
+		MaxNoteCount:     500,
+		AllowanceAuthor:  "system",
+	}
+
+	t.Run("renders version footer on home, setup, and admin pages", func(t *testing.T) {
+		ms := &mockStore{
+			homeData: store.HomeData{
+				Settings:        baseSettings,
+				NeedsAdminSetup: true,
+			},
+			settings: baseSettings,
+		}
+
+		handler := NewHandler(ms, "X-Webauth-User", testTrustedProxies, nil, log.New(&bytes.Buffer{}, "", 0), nil, "2026.12.20_1326-abc1234")
+
+		homeRec := httptest.NewRecorder()
+		handler.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if homeRec.Code != http.StatusOK {
+			t.Fatalf("GET / status = %d, want 200", homeRec.Code)
+		}
+		if !strings.Contains(homeRec.Body.String(), `<footer class="page-footer">Version 2026.12.20_1326-abc1234</footer>`) {
+			t.Errorf("GET / missing version footer:\n%s", homeRec.Body.String())
+		}
+
+		setupReq := httptest.NewRequest(http.MethodGet, "/admin/setup", nil)
+		setupReq.RemoteAddr = "127.0.0.1:12345"
+		setupRec := httptest.NewRecorder()
+		handler.ServeHTTP(setupRec, setupReq)
+		if setupRec.Code != http.StatusOK {
+			t.Fatalf("GET /admin/setup status = %d, want 200", setupRec.Code)
+		}
+		if !strings.Contains(setupRec.Body.String(), `<footer class="page-footer">Version 2026.12.20_1326-abc1234</footer>`) {
+			t.Errorf("GET /admin/setup missing version footer:\n%s", setupRec.Body.String())
+		}
+
+		// Add an administrator and verify /admin renders the footer.
+		ms.users = []model.User{
+			{ID: 1, Username: "admin", IsAdmin: true},
+		}
+		ms.homeData.NeedsAdminSetup = false
+		adminReq := httptest.NewRequest(http.MethodGet, "/admin", nil)
+		adminReq.RemoteAddr = "127.0.0.1:12345"
+		adminReq.Header.Set("X-Webauth-User", "admin")
+		adminRec := httptest.NewRecorder()
+		handler.ServeHTTP(adminRec, adminReq)
+		if adminRec.Code != http.StatusOK {
+			t.Fatalf("GET /admin status = %d, want 200", adminRec.Code)
+		}
+		if !strings.Contains(adminRec.Body.String(), `<footer class="page-footer">Version 2026.12.20_1326-abc1234</footer>`) {
+			t.Errorf("GET /admin missing version footer:\n%s", adminRec.Body.String())
+		}
+	})
+
+	t.Run("omits footer when version is empty or whitespace", func(t *testing.T) {
+		ms := &mockStore{
+			homeData: store.HomeData{Settings: baseSettings},
+			settings: baseSettings,
+		}
+		handler := NewHandler(ms, "X-Webauth-User", testTrustedProxies, nil, log.New(&bytes.Buffer{}, "", 0), nil, "   ")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET / status = %d, want 200", rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), `class="page-footer"`) {
+			t.Errorf("GET / unexpectedly rendered version footer for empty version")
+		}
+	})
+
+	t.Run("escapes HTML characters in version string", func(t *testing.T) {
+		ms := &mockStore{
+			homeData: store.HomeData{Settings: baseSettings},
+			settings: baseSettings,
+		}
+		handler := NewHandler(ms, "X-Webauth-User", testTrustedProxies, nil, log.New(&bytes.Buffer{}, "", 0), nil, `<script>alert(1)</script>`)
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET / status = %d, want 200", rec.Code)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, `<script>alert(1)</script>`) {
+			t.Errorf("GET / rendered unescaped version string")
+		}
+		if !strings.Contains(body, `&lt;script&gt;alert(1)&lt;/script&gt;`) {
+			t.Errorf("GET / missing escaped version string")
+		}
+	})
 }

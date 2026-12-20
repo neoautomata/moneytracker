@@ -32,6 +32,9 @@
         <button type="submit" class="btn-primary">Create Administrator</button>
       </form>
     </main>
+    {{if .Version}}
+    <footer class="page-footer">Version {{.Version}}</footer>
+    {{end}}
   </div>
 </body>
 </html>
