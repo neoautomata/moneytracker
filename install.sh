@@ -5,8 +5,8 @@ PREFIX="/usr/local"
 CHECK_ONLY=0
 SKIP_TESTS=0
 MIN_GO_MAJOR=1
-MIN_GO_MINOR=26
-MIN_GO_PATCH=1
+MIN_GO_MINOR=27
+MIN_GO_PATCH=4
 MIN_GO_VERSION="${MIN_GO_MAJOR}.${MIN_GO_MINOR}.${MIN_GO_PATCH}"
 BUILD_DIR=""
 TMP_BIN=""
@@ -136,7 +136,7 @@ if [[ ${SKIP_TESTS} -eq 0 ]]; then
   echo "The installer runs the test suite."
   (
     cd "${SCRIPT_DIR}"
-    GOEXPERIMENT=nojsonv2 CGO_ENABLED=1 go test -race -count=1 ./...
+    CGO_ENABLED=1 go test -race -count=1 ./...
   )
 fi
 
@@ -164,7 +164,7 @@ fi
 echo "The installer builds moneytracker (${BUILD_VERSION})."
 (
   cd "${SCRIPT_DIR}"
-  GOEXPERIMENT=nojsonv2 CGO_ENABLED=1 go build -trimpath -ldflags "-X github.com/neoautomata/moneytracker/internal/version.buildVersion=${BUILD_VERSION}" -o "${BUILD_DIR}/moneytracker" ./cmd/moneytracker
+  CGO_ENABLED=1 go build -trimpath -ldflags "-X github.com/neoautomata/moneytracker/internal/version.buildVersion=${BUILD_VERSION}" -o "${BUILD_DIR}/moneytracker" ./cmd/moneytracker
 )
 
 while [[ "${PREFIX}" != "/" && "${PREFIX}" == */ ]]; do

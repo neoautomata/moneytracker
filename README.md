@@ -5,7 +5,7 @@ The server provides a web interface and HTTP endpoints from a single Go binary.
 
 ## Design Rationale
 
-- **Single binary**: The build embeds all HTML templates into one executable with no runtime asset files.
+- **Single binary**: The build embeds all HTML templates and IANA timezone data (`time/tzdata`) into one executable with no runtime asset files.
 - **SQLite WAL storage**: The server stores accounts, notes, and settings in one SQLite database with Write-Ahead Logging and immediate write transactions.
 - **Functional core, imperative shell**: Pure packages (`internal/allowance`, `internal/money`, `internal/model`) implement scheduling, 64-bit integer arithmetic for minor units, and domain rules without side effects. Shell packages (`internal/app`, `internal/store`, `internal/web`, `internal/auth`, `internal/fx`) isolate filesystem, network, and timer I/O.
 - **Exact money math**: Balances use 64-bit signed integers for minor currency units to prevent floating-point rounding errors.
@@ -56,13 +56,8 @@ The `auth` and `web` packages check identity and CSRF tokens before calling `sto
 
 ### Prerequisites
 
-- Go `1.26.1` or newer
+- Go `1.27.4` or newer
 - A C compiler (`cc`, `gcc`, `clang`, or a custom `CC` variable) for CGO SQLite3 support
-
-> [!IMPORTANT]
-> Set `GOEXPERIMENT=nojsonv2` when building or testing on Go `1.27` or newer.
-> The `tailscale.com v1.96.3` dependency depends indirectly on `github.com/go-json-experiment/json`, which requires `nojsonv2` on Go `1.27+`.
-> The `./install.sh` script sets `GOEXPERIMENT=nojsonv2` and `CGO_ENABLED=1` automatically.
 
 ### Automated Installation
 
@@ -94,13 +89,13 @@ Installer options:
 Run the full test suite with race detection from the repository root:
 
 ```bash
-GOEXPERIMENT=nojsonv2 CGO_ENABLED=1 go test -race -count=1 ./...
+CGO_ENABLED=1 go test -race -count=1 ./...
 ```
 
 Build the binary manually:
 
 ```bash
-GOEXPERIMENT=nojsonv2 CGO_ENABLED=1 go build -trimpath -o /usr/local/bin/moneytracker ./cmd/moneytracker
+CGO_ENABLED=1 go build -trimpath -o /usr/local/bin/moneytracker ./cmd/moneytracker
 ```
 
 ## Quick Start
