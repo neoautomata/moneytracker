@@ -49,6 +49,7 @@ var flagSpecs = []flagSpec{
 	{name: "db_path", typeName: "string", usage: "Path to the SQLite database file", note: "(required)"},
 	{name: "listen_mode", typeName: "string", usage: "Listen mode: tcp or tsnet", note: "(default: tcp, or tsnet with --tailscale_dir)"},
 	{name: "listen_addr", typeName: "string", usage: "Listen address", note: "(default: 127.0.0.1:8080 for tcp, :80 for tsnet)"},
+	{name: "health_listen_addr", typeName: "string", usage: "Optional TCP address for local /healthz checks", note: "(disabled when empty)"},
 	{name: "tailscale_dir", typeName: "string", usage: "Path to the Tailscale state directory"},
 	{name: "tailscale_hostname", typeName: "string", usage: "Tailscale hostname", note: "(default: mt)"},
 	{name: "auth_header", typeName: "string", usage: "Name of the HTTP authentication header", note: "(default: X-Webauth-User)"},
@@ -95,6 +96,7 @@ type Config struct {
 	DBPath                     string
 	ListenMode                 string
 	ListenAddr                 string
+	HealthListenAddr           string
 	TailscaleDir               string
 	TailscaleHostname          string
 	AuthHeader                 string
@@ -224,6 +226,14 @@ func Parse(args []string, lookupEnv func(string) (string, bool)) (Config, error)
 		return Config{}, fmt.Errorf("%w: listen_addr: %v", errInvalidConfig, err)
 	}
 	cfg.ListenAddr = listenAddrVal
+
+	healthAddrVal := resolve("health_listen_addr", "MONEYTRACKER_HEALTH_LISTEN_ADDR", "")
+	if healthAddrVal != "" {
+		if err := validateListenAddr(healthAddrVal); err != nil {
+			return Config{}, fmt.Errorf("%w: health_listen_addr: %v", errInvalidConfig, err)
+		}
+		cfg.HealthListenAddr = healthAddrVal
+	}
 
 	tsHostVal := resolve("tailscale_hostname", "MONEYTRACKER_TAILSCALE_HOSTNAME", "mt")
 	if err := validateTailscaleHostname(tsHostVal); err != nil {

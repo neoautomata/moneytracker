@@ -204,6 +204,11 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// Ping checks whether the database connection is alive.
+func (s *Store) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
+}
+
 func (s *Store) initSchema(ctx context.Context, def model.Settings) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

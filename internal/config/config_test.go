@@ -1293,3 +1293,45 @@ func TestVersionFlag(t *testing.T) {
 		t.Errorf("Usage() missing --version flag:\n%s", Usage())
 	}
 }
+
+func TestHealthListenAddrParsing(t *testing.T) {
+	dbFile := filepath.Join(t.TempDir(), "health.db")
+	noEnv := func(string) (string, bool) { return "", false }
+
+	cfg, err := Parse([]string{"--db_path", dbFile}, noEnv)
+	if err != nil {
+		t.Fatalf("Parse default failed: %v", err)
+	}
+	if cfg.HealthListenAddr != "" {
+		t.Fatalf("default HealthListenAddr = %q, want empty", cfg.HealthListenAddr)
+	}
+
+	env := func(key string) (string, bool) {
+		if key == "MONEYTRACKER_HEALTH_LISTEN_ADDR" {
+			return "127.0.0.1:8081", true
+		}
+		return "", false
+	}
+	cfg, err = Parse([]string{"--db_path", dbFile}, env)
+	if err != nil {
+		t.Fatalf("Parse env failed: %v", err)
+	}
+	if cfg.HealthListenAddr != "127.0.0.1:8081" {
+		t.Fatalf("env HealthListenAddr = %q, want 127.0.0.1:8081", cfg.HealthListenAddr)
+	}
+
+	cfg, err = Parse([]string{"--db_path", dbFile, "--health_listen_addr", "127.0.0.1:9090"}, env)
+	if err != nil {
+		t.Fatalf("Parse flag override failed: %v", err)
+	}
+	if cfg.HealthListenAddr != "127.0.0.1:9090" {
+		t.Fatalf("flag HealthListenAddr = %q, want 127.0.0.1:9090", cfg.HealthListenAddr)
+	}
+
+	if _, err := Parse([]string{"--db_path", dbFile, "--health_listen_addr", "not-a-host-port"}, noEnv); !errors.Is(err, errInvalidConfig) {
+		t.Fatalf("expected errInvalidConfig for invalid health_listen_addr, got %v", err)
+	}
+	if !strings.Contains(Usage(), "--health_listen_addr") {
+		t.Errorf("Usage() missing --health_listen_addr:\n%s", Usage())
+	}
+}

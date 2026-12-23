@@ -2488,3 +2488,142 @@ func TestVersionFlagAndWebFooter(t *testing.T) {
 		}
 	})
 }
+
+func TestNewHealthHandler(t *testing.T) {
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		pingErr    error
+		wantStatus int
+		wantBody   string
+		wantAllow  string
+	}{
+		{
+			name:       "get_healthy",
+			method:     http.MethodGet,
+			path:       "/healthz",
+			wantStatus: http.StatusOK,
+			wantBody:   "ok\n",
+		},
+		{
+			name:       "head_healthy",
+			method:     http.MethodHead,
+			path:       "/healthz",
+			wantStatus: http.StatusOK,
+			wantBody:   "",
+		},
+		{
+			name:       "get_unhealthy",
+			method:     http.MethodGet,
+			path:       "/healthz",
+			pingErr:    errors.New("db down"),
+			wantStatus: http.StatusServiceUnavailable,
+			wantBody:   "unhealthy\n",
+		},
+		{
+			name:       "post_method_not_allowed",
+			method:     http.MethodPost,
+			path:       "/healthz",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantAllow:  "GET, HEAD",
+		},
+		{
+			name:       "unknown_path_not_found",
+			method:     http.MethodGet,
+			path:       "/other",
+			wantStatus: http.StatusNotFound,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHealthHandler(func(context.Context) error { return tc.pingErr })
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			if tc.wantAllow != "" && rec.Header().Get("Allow") != tc.wantAllow {
+				t.Fatalf("Allow = %q, want %q", rec.Header().Get("Allow"), tc.wantAllow)
+			}
+			if tc.wantBody != "" && rec.Body.String() != tc.wantBody {
+				t.Fatalf("body = %q, want %q", rec.Body.String(), tc.wantBody)
+			}
+			if tc.method == http.MethodHead && rec.Body.Len() != 0 {
+				t.Fatalf("HEAD body = %q, want empty", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestRunWithHealthListenAddr(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "health_run.db")
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stdout syncBuffer
+	var stderr syncBuffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runWithDeps(runCtx, []string{
+			"--db_path", dbPath,
+			"--listen_addr", "127.0.0.1:0",
+			"--health_listen_addr", "127.0.0.1:0",
+			"--v", "2",
+		}, emptyLookupEnv, &stdout, &stderr, defaultListenerFactory{}, time.Now, time.Hour)
+	}()
+
+	const prefix = "The health server listens on "
+	var healthAddr string
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		logs := stderr.String()
+		if idx := strings.Index(logs, prefix); idx >= 0 {
+			rest := logs[idx+len(prefix):]
+			if nl := strings.IndexByte(rest, '\n'); nl > 0 {
+				healthAddr = strings.TrimSuffix(strings.TrimSpace(rest[:nl]), ".")
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("timed out waiting for health listener; stderr=%s", logs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	resp, err := http.Get(fmt.Sprintf("http://%s/healthz", healthAddr))
+	if err != nil {
+		cancel()
+		t.Fatalf("GET /healthz failed: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	closeBody(t, resp.Body)
+	if err != nil {
+		cancel()
+		t.Fatalf("read /healthz body failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != "ok\n" {
+		cancel()
+		t.Fatalf("GET /healthz = (%d, %q), want (200, \"ok\\n\")", resp.StatusCode, string(body))
+	}
+
+	headResp, err := http.Head(fmt.Sprintf("http://%s/healthz", healthAddr))
+	if err != nil {
+		cancel()
+		t.Fatalf("HEAD /healthz failed: %v", err)
+	}
+	closeBody(t, headResp.Body)
+	if headResp.StatusCode != http.StatusOK {
+		cancel()
+		t.Fatalf("HEAD /healthz status = %d, want 200", headResp.StatusCode)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("runWithDeps returned error: %v", err)
+	}
+}

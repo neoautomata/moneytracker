@@ -192,6 +192,36 @@ func withPeerAuth(next http.Handler, trustedProxies []netip.Prefix, resolve peer
 	})
 }
 
+// newHealthHandler serves GET and HEAD health checks on /healthz.
+func newHealthHandler(ping func(context.Context) error) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if ping != nil {
+			if err := ping(r.Context()); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				if r.Method == http.MethodGet {
+					_, _ = io.WriteString(w, "unhealthy\n")
+				}
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, "ok\n")
+		}
+	})
+}
+
 // newHTTPServer builds the HTTP server with bounded timeouts and header limits.
 func newHTTPServer(cfg config.Config, handler http.Handler, logger *log.Logger, baseCtx context.Context) *http.Server {
 	return &http.Server{
@@ -362,6 +392,23 @@ func runServer(
 		}
 	}()
 
+	var healthLn net.Listener
+	if cfg.HealthListenAddr != "" {
+		var lc net.ListenConfig
+		healthLn, err = lc.Listen(ctx, "tcp", cfg.HealthListenAddr)
+		if err != nil {
+			return fmt.Errorf("the server failed to create a health listener: %w", err)
+		}
+		defer func() {
+			if closeErr := healthLn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				logger.Printf("The server failed to close the health listener: %v", closeErr)
+				if retErr == nil {
+					retErr = fmt.Errorf("the server failed to close the health listener: %w", closeErr)
+				}
+			}
+		}()
+	}
+
 	// Start the background ticker after the listener opens.
 	tickerCtx, cancelTicker := context.WithCancel(context.Background())
 	var tickerWg sync.WaitGroup
@@ -412,14 +459,42 @@ func runServer(
 		serverErrCh <- nil
 	}()
 
+	var healthSrv *http.Server
+	var healthErrCh chan error
+	if healthLn != nil {
+		healthSrv = newHTTPServer(cfg, newHealthHandler(st.Ping), logger, baseCtx)
+		if cfg.Verbose >= 2 {
+			logger.Printf("The health server listens on %s.", healthLn.Addr().String())
+		}
+		healthErrCh = make(chan error, 1)
+		go func() {
+			if err := healthSrv.Serve(healthLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				healthErrCh <- err
+				return
+			}
+			healthErrCh <- nil
+		}()
+	}
+
 	select {
 	case <-ctx.Done():
 		if cfg.Verbose > 0 {
 			logger.Print("The server received a stop signal. The server stops now.")
 		}
 	case err := <-serverErrCh:
+		if healthSrv != nil {
+			_ = healthSrv.Close()
+			<-healthErrCh
+		}
 		if err != nil {
 			return fmt.Errorf("the server failed: %w", err)
+		}
+		return nil
+	case err := <-healthErrCh:
+		_ = srv.Close()
+		<-serverErrCh
+		if err != nil {
+			return fmt.Errorf("the health server failed: %w", err)
 		}
 		return nil
 	}
@@ -430,6 +505,24 @@ func runServer(
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancelShutdown()
+
+	if healthSrv != nil {
+		if err := healthSrv.Shutdown(shutdownCtx); err != nil {
+			cancelBase()
+			_ = healthSrv.Close()
+			if serveErr := <-healthErrCh; serveErr != nil {
+				logger.Printf("The health server stopped serving with an error: %v", serveErr)
+			}
+			_ = srv.Close()
+			<-serverErrCh
+			return fmt.Errorf("the health server failed to stop: %w", err)
+		}
+		if err := <-healthErrCh; err != nil {
+			_ = srv.Close()
+			<-serverErrCh
+			return fmt.Errorf("the health server failed: %w", err)
+		}
+	}
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		cancelBase()
